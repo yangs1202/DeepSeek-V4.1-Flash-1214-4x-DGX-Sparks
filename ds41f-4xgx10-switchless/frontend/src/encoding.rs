@@ -1358,7 +1358,8 @@ pub enum ControlMarker {
 /// as it arrives: reasoning and content come out as soon as they cannot be the start of a marker,
 /// each tool call once its invoke block has parsed (with the same rules as parse_tool_calls).
 /// Where the reference parser would raise on malformed tool calls, the rest of the output is passed
-/// on as plain content instead.
+/// on as plain content instead. A parameter name the model repeats inside one invoke is the exception:
+/// the call is kept and the last value wins (see `duplicate_params`).
 pub struct StreamParser {
     phase: Phase,
     /// Text not yet consumed. In the tool-call phases it starts at the current invoke (or at the `>`
@@ -1381,6 +1382,8 @@ pub struct StreamParser {
     streaming_str_param: bool,
     stream_param_pos: usize,
     seen_params: Vec<String>,
+    /// Parameters whose name an earlier parameter of the same invoke already had.
+    dup_params: usize,
     auth_think_end: Vec<usize>,
     auth_eos: Vec<usize>,
     auth_dsml: Vec<usize>,
@@ -1431,6 +1434,7 @@ impl StreamParser {
             streaming_str_param: false,
             stream_param_pos: 0,
             seen_params: Vec::new(),
+            dup_params: 0,
             auth_think_end: Vec::new(),
             auth_eos: Vec::new(),
             auth_dsml: Vec::new(),
@@ -1440,6 +1444,15 @@ impl StreamParser {
 
     pub fn tool_calls_seen(&self) -> usize {
         self.calls
+    }
+
+    /// How many parameters repeated a name already used in their invoke. The model does this when it
+    /// labels a value with the wrong name (`computer` on the command, then `computer` again on the
+    /// id). The reference parser rejects the call; here the call goes on and the last value wins,
+    /// as it does for a JSON reader given the repeated key, so the caller sees a tool call it can
+    /// validate rather than raw DSML in the content.
+    pub fn duplicate_params(&self) -> usize {
+        self.dup_params
     }
 
     pub fn push(&mut self, text: &str, out: &mut Vec<Delta>) {
@@ -1827,11 +1840,11 @@ impl StreamParser {
                     if self.call_open {
                         if !self.streaming_str_param {
                             if let Some((pname, is_str, consumed)) = match_param_header(&self.buf[self.pos..]) {
-                                if self.seen_params.iter().any(|k| k == &pname) {
-                                    self.abort_open_call();
-                                    return;
-                                }
                                 if is_str {
+                                    // A repeated name is streamed as a repeated key: the last one wins.
+                                    if self.seen_params.iter().any(|k| k == &pname) {
+                                        self.dup_params += 1;
+                                    }
                                     let sep = if self.param_count > 0 { ", " } else { "" };
                                     out.push(Delta::ToolCallArgs(
                                         self.calls,
@@ -1897,8 +1910,7 @@ impl StreamParser {
                                     return;
                                 };
                                 if self.seen_params.iter().any(|k| k == &pname) {
-                                    self.abort_open_call();
-                                    return;
+                                    self.dup_params += 1;
                                 }
                                 let sep = if self.param_count > 0 { ", " } else { "" };
                                 let val_json = if flag == "true" { to_json(&Value::String(value)) } else { value };
@@ -1921,9 +1933,10 @@ impl StreamParser {
                                     self.fail(out);
                                     continue;
                                 };
-                                if self.args.iter().any(|(k, _, _)| *k == pname) {
-                                    self.fail(out);
-                                    continue;
+                                // A repeated name replaces the earlier value: the last one wins.
+                                if let Some(i) = self.args.iter().position(|(k, _, _)| *k == pname) {
+                                    self.args.remove(i);
+                                    self.dup_params += 1;
                                 }
                                 self.args.push((pname, value, flag));
                                 self.pos = p + s.len();
@@ -2228,6 +2241,48 @@ mod tests {
         let v1: Value = serde_json::from_str(&args1).unwrap();
         assert_eq!(v0["content"], "if a < b and x > y:\n    print(\"hi \\\"there\\\"\")\n");
         assert_eq!(v1["cmd"], "python3 /tmp/a.py");
+    }
+
+    #[test]
+    fn stream_parser_duplicate_param_names() {
+        // The model labels the command `computer`, then gives `computer` again with the id.
+        let text = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"computer_bash\">\n<｜DSML｜ parameter name=\"computer\" string=\"true\">whoami; ls -la | head -40</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"computer\" string=\"true\">05b7dd08</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"timeout_ms\" string=\"false\">60000</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"timeout_ms\" string=\"false\">5000</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>";
+
+        // Incremental (live SSE): the call completes, nothing leaks into the content, and a JSON
+        // reader keeps the last value of each repeated key.
+        for step in [1usize, 3, 4096] {
+            let mut p = StreamParser::build(ThinkingMode::Chat, true, false, true);
+            let mut deltas = Vec::new();
+            let chars: Vec<char> = text.chars().collect();
+            for ch in chars.chunks(step) {
+                p.push(&ch.iter().collect::<String>(), &mut deltas);
+            }
+            p.finish(&mut deltas);
+            let mut args = String::new();
+            let mut ended = false;
+            for d in deltas {
+                match d {
+                    Delta::ToolCallStart(0, n) => assert_eq!(n, "computer_bash"),
+                    Delta::ToolCallArgs(0, f) => args.push_str(&f),
+                    Delta::ToolCallEnd(0) => ended = true,
+                    other => panic!("unexpected delta at step {step}: {other:?}"),
+                }
+            }
+            assert!(ended);
+            assert_eq!(p.tool_calls_seen(), 1);
+            assert_eq!(p.duplicate_params(), 2);
+            assert!(p.saw_eos);
+            let parsed: Value = serde_json::from_str(&args).expect("valid streamed JSON arguments");
+            assert_eq!(parsed, json!({"computer": "05b7dd08", "timeout_ms": 5000}));
+        }
+
+        // Whole calls (non-streaming requests and the Anthropic path): the same arguments.
+        let mut p = StreamParser::new(ThinkingMode::Chat);
+        let mut deltas = Vec::new();
+        p.push(text, &mut deltas);
+        p.finish(&mut deltas);
+        assert_eq!(deltas, vec![Delta::ToolCall(0, "computer_bash".into(), "{\"computer\": \"05b7dd08\", \"timeout_ms\": 5000}".into())]);
+        assert_eq!(p.duplicate_params(), 2);
     }
 
     #[test]
