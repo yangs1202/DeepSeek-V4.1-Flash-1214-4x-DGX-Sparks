@@ -1085,6 +1085,13 @@ impl Gen {
                         self.app.engine.release(self.session_id);
                         return Some(Err("repetition loop interrupted an incomplete tool call".into()));
                     }
+                    if self.parser.duplicate_params() > 0 {
+                        eprintln!(
+                            "req {}: {} tool-call parameter(s) repeated a name already used in their invoke; the last value wins",
+                            self.req_id,
+                            self.parser.duplicate_params()
+                        );
+                    }
                     let finish = if self.parser.tool_calls_seen() > 0 {
                         Finish::ToolCalls
                     } else if let Some(f) = self.stopped {
