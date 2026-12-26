@@ -658,10 +658,10 @@ __global__ void __launch_bounds__(160) k_idx_gather(const uint8_t* __restrict__ 
 
 __global__ void __launch_bounds__(128) k_idx_unperm(const int* __restrict__ src, int* __restrict__ dst, int Q, int r0) {
   const int row = r0 + blockIdx.x, t = threadIdx.x;
-  const int r = row & (kRanks - 1), i = row / kRanks;
+  const int src_row = IndexRows::source(row, Q);
   // kIdxTopk = 512 ints = 128 uint4s
   reinterpret_cast<uint4*>(dst + (size_t)row * kIdxTopk)[t] =
-      reinterpret_cast<const uint4*>(src + (size_t)(r * Q + i) * kIdxTopk)[t];
+      reinterpret_cast<const uint4*>(src + (size_t)src_row * kIdxTopk)[t];
 }
 
 // Query preparation for index_p (p_wproj, ix_wqb, index_q_prep): depends only on p.y, p.qq/p.qs, and p.pos,
@@ -672,7 +672,7 @@ void Model::Impl::index_prep_p(int L, int M, bool wpf_ready) {
   const LayerW& w = lw[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
   static const bool idx_stride = !std::getenv("DSGB10_PF_IDX_STRIDE") || std::atoi(std::getenv("DSGB10_PF_IDX_STRIDE")) != 0;
-  if (idx_stride && L < 20 && !reindex(L) && M >= 512) {
+  if (idx_stride && strided_index(L, M)) {
     if (!wpf_ready) {
       if (n > 0) {
         dsk::gemm_bf16_p(p.y, n, w.p_wproj, kIdxHeads, kDim, p.wpf, st);
@@ -712,7 +712,7 @@ void Model::Impl::index_p(int L, int a, int M, bool toa, bool prepped, bool wpf_
   const int ratio = ratio_of(L), slot = idx_slot(L);
   static const bool idx_stride = !std::getenv("DSGB10_PF_IDX_STRIDE") || std::atoi(std::getenv("DSGB10_PF_IDX_STRIDE")) != 0;
   if (!prepped) index_prep_p(L, M, wpf_ready);
-  if (idx_stride && L < 20 && !reindex(L) && M >= 512) {
+  if (idx_stride && strided_index(L, M)) {
     const int ns = rank < M ? (M - 1 - rank) / kRanks + 1 : 0;
     if (ns > 0) {
       const attn::IndexKeys ik = kvs[kv_slot(kv_source(L))].keys();
@@ -732,7 +732,8 @@ void Model::Impl::index_p(int L, int a, int M, bool toa, bool prepped, bool wpf_
     const cudaStream_t ag_st = async_ag ? p.cs : st;
     comm::allgather(ch, p.topk_mine, tmp, (size_t)Q * kIdxTopk * 4, ag_st);
     // Encoder layers sharing this index use the same TOA rows, at their original offsets.
-    k_idx_unperm<<<toa ? n : M, 128, 0, ag_st>>>(tmp, p.topk[slot], Q, toa ? r0 : 0);
+    const auto rows = IndexRows::plan(toa, M, r0, n);
+    k_idx_unperm<<<rows.count, 128, 0, ag_st>>>(tmp, p.topk[slot], Q, rows.first);
     CUDA_CHECK(cudaGetLastError());
     return;
   }
@@ -921,7 +922,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   const int base = win_lo >= 0 ? win_lo : std::max(0, a - 127);
   const float2* tab = L < 2 ? rope_plain : rope_yarn;
   const attn::Window win{p.lin_kv, p.lin_sc, -1, base};
-  const bool toa = p.toa && L < 20 && win_lo < 0 && M >= 64;
+  const bool toa = token_owner_attn(p.toa, L, M, win_lo);
   const bool pack_qkv = (pf_pack_qkv && M >= 64) || toa;
   const bool need_q_ag = !toa || (idx_stride && idx_src(L) && M >= 512);
   const bool local_pair = ncomp == 2 && model::prefill_uses_local_pair(a, M, pf_local_pair) &&
