@@ -178,6 +178,22 @@ fn spans_agree(have: &[(u32, u32, u64)], spans: &[(u32, u32, u64)], reused: usiz
         .all(|&(start, rows, hash)| spans.iter().any(|&(s, r, h)| s == start && r == rows && h == hash))
 }
 
+/// The bytes of a shared text prefix that are safe to reuse from a session whose images may differ:
+/// `n` when every image inside it is this request's image, otherwise the text before the first image
+/// that is another one. A client can re-encode an image it already sent (a screenshot recompressed as
+/// the history grows); the text and ids before that image are still this prompt's, so the session is
+/// reused up to there instead of not at all.
+fn agreed_prefix(s: &Session, spans: &[(u32, u32, u64)], n: usize) -> usize {
+    let reused = s.ends.partition_point(|&x| x <= n);
+    s.spans
+        .iter()
+        .filter(|&&(start, rows, _)| start as usize + rows as usize <= reused)
+        .filter(|&&(start, rows, hash)| !spans.iter().any(|&(s2, r, h)| s2 == start && r == rows && h == hash))
+        .map(|&(start, _, _)| if start == 0 { 0 } else { s.ends[start as usize - 1] })
+        .min()
+        .map_or(n, |before| before.min(n))
+}
+
 fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(1469598103934665603u64, |h, &x| (h ^ x as u64).wrapping_mul(1099511628211))
 }
@@ -401,16 +417,15 @@ impl SessionTable {
         // continuation, then most recently used session, then stable session ID.
         let mut top: Option<(u64, usize, bool, u64)> = None;
         for (&id, s) in &self.sessions {
-            let n = common_prefix(text.as_bytes(), s.text.as_bytes());
+            let mut n = common_prefix(text.as_bytes(), s.text.as_bytes());
+            // a session with another image inside the shared text shares only the text before that
+            // image: counted in full it would hide a session with the same text and this request's
+            // images, and left out it would cost the whole prefix for one re-encoded image
+            if let Some((spans, _)) = images {
+                n = agreed_prefix(s, spans, n);
+            }
             if n == 0 {
                 continue;
-            }
-            // a session with another image inside the shared text is not a candidate: it would hide one
-            // with the same text and this request's images
-            if let Some((spans, _)) = images {
-                if !spans_agree(&s.spans, spans, s.ends.partition_point(|&x| x <= n)) {
-                    continue;
-                }
             }
             let in_place = !s.busy && n + PROMPT_SLACK >= s.prompt_len;
             let key = (n, in_place, s.last_used, id);
@@ -910,9 +925,10 @@ mod tests {
         assert!(!t.sessions.contains_key(&fork.session_id));
         assert!(t.fork_pins.is_empty());
 
-        // A different image now evicts the unpinned parent during planning.
-        let (_, other) = with_images(&tok, &text, &[5], &[8]);
-        let (new, released) = t.plan_images(&text, &tok, &other, &ids);
+        // A prompt that shares nothing now evicts the unpinned parent during planning.
+        let unrelated = format!("{}{placeholder}", "y".repeat(MIN_SHARED));
+        let (other_ids, other) = with_images(&tok, &unrelated, &[5], &[8]);
+        let (new, released) = t.plan_images(&unrelated, &tok, &other, &other_ids);
         assert_eq!(released, vec![base]);
         t.unplan(new.session_id);
         assert_eq!(t.len(), 0);
@@ -959,7 +975,7 @@ mod tests {
         // the same text around another image of the same size, used later
         let (_, other) = with_images(&tok, &p1, &[5], &[8]);
         let (second, _) = t.plan_images(&p1, &tok, &other, &ids);
-        assert_eq!((second.reused, second.base_session_id), (0, 0), "another image: nothing reused");
+        assert!(second.reused <= mine[0].0 as usize, "another image: nothing of it is reused: {}", second.reused);
         t.finish_images(second.session_id, &p1, &second.ids, &other, &gen, &tok);
         let p2 = format!("{p1}A screenshot.<｜User｜>and this?</think>");
         let (ids2, spans2) = with_images(&tok, &p2, &[5], &[7]);
@@ -983,9 +999,83 @@ mod tests {
         assert_eq!(same_ids, ids2, "two images of one size spell identical ids");
         let (plan2, _) = t.plan_images(&p2, &tok, &spans2, &ids2);
         assert_ne!(plan2.session_id, plan.session_id);
-        assert_eq!(plan2.reused, 0, "nothing is reused past another image");
-        assert_eq!(plan2.base_session_id, 0);
+        assert!(plan2.reused <= spans1[0].0 as usize, "nothing is reused from another image on: {}", plan2.reused);
         assert_eq!(plan2.ids, ids2);
+    }
+
+    /// A byte tokenizer whose only added token is the image placeholder: independent of model files.
+    fn byte_tokenizer() -> Tokenizer {
+        let vocab: HashMap<_, _> = crate::tokenizer::bytes_to_unicode().into_iter().enumerate()
+            .map(|(id, c)| (c.to_string(), id)).collect();
+        Tokenizer::from_json(&serde_json::json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "added_tokens": [{"id": crate::vision::IMAGE_TOKEN_ID, "content": crate::encoding::IMAGE_PLACEHOLDER, "special": true, "normalized": false}]
+        }).to_string()).unwrap()
+    }
+
+    /// A client re-encodes an image it already sent (a screenshot recompressed as the history grows):
+    /// the text is the same, one image inside it is not. The session is reused up to that image, not
+    /// past it and not from nothing.
+    #[test]
+    fn a_reencoded_image_keeps_the_prefix_before_it() {
+        let tok = byte_tokenizer();
+        let ph = crate::encoding::IMAGE_PLACEHOLDER;
+        let p1 = format!("{}{ph}{}{ph}{}", "a".repeat(80), "b".repeat(40), "c".repeat(40));
+        let p2 = format!("{p1}{}{}", "d".repeat(10), "e".repeat(20));
+        let plan_once = |rows: &[u32], hashes: &[u64]| {
+            let mut t = SessionTable::new(8, 1 << 20);
+            let (ids1, spans1) = with_images(&tok, &p1, &[5, 6], &[7, 8]);
+            let (first, _) = t.plan_images(&p1, &tok, &spans1, &ids1);
+            t.finish_images(first.session_id, &p1, &first.ids, &spans1, &tok.encode(&"d".repeat(10)), &tok);
+            let (ids2, spans2) = with_images(&tok, &p2, rows, hashes);
+            let (plan, _) = t.plan_images(&p2, &tok, &spans2, &ids2);
+            assert_eq!(plan.ids, ids2, "the ids are a cold run's");
+            let from = if plan.base_session_id != 0 { plan.base_session_id } else { plan.session_id };
+            assert!(plan.reused == 0 || from == first.session_id, "what is reused is the first session's");
+            (plan.reused, spans1)
+        };
+        // the same images: everything up to the new text
+        let (reused, spans1) = plan_once(&[5, 6], &[7, 8]);
+        assert!(reused >= (spans1[1].0 + spans1[1].1) as usize, "both images reused: {reused}");
+        // the second image re-encoded: the first image and the text up to the second
+        let (reused, spans1) = plan_once(&[5, 6], &[7, 9]);
+        assert_eq!(reused, spans1[1].0 as usize, "up to the second image");
+        assert!(reused >= (spans1[0].0 + spans1[0].1) as usize, "the first image is inside it");
+        // the first image re-encoded: only the text before it
+        let (reused, spans1) = plan_once(&[5, 6], &[6, 8]);
+        assert_eq!(reused, spans1[0].0 as usize, "up to the first image");
+        // the first image re-encoded at another size: the later image's ids have moved, nothing of it is reused
+        let (reused, spans1) = plan_once(&[4, 6], &[6, 8]);
+        assert_eq!(reused, spans1[0].0 as usize, "up to the resized image");
+        // the second image re-encoded at another size
+        let (reused, spans1) = plan_once(&[5, 9], &[7, 9]);
+        assert_eq!(reused, spans1[1].0 as usize, "up to the resized second image");
+    }
+
+    /// The session with this request's images still wins over one that shares the text with another image.
+    #[test]
+    fn the_session_with_the_same_images_wins_over_a_longer_text_with_another() {
+        let tok = byte_tokenizer();
+        let ph = crate::encoding::IMAGE_PLACEHOLDER;
+        let p1 = format!("{}{ph}{}", "a".repeat(80), "b".repeat(40));
+        let mut t = SessionTable::new(8, 1 << 20);
+        let (ids, mine) = with_images(&tok, &p1, &[5], &[7]);
+        let (first, _) = t.plan_images(&p1, &tok, &mine, &ids);
+        t.finish_images(first.session_id, &p1, &first.ids, &mine, &[], &tok);
+        // the same text around another image, with a longer history, used later
+        let longer = format!("{p1}{}", "c".repeat(60));
+        let (ids_o, other) = with_images(&tok, &longer, &[5], &[8]);
+        let (second, _) = t.plan_images(&longer, &tok, &other, &ids_o);
+        assert_eq!(second.reused, mine[0].0 as usize, "only the text before the other image");
+        t.unpin_fork(second.base_session_id);
+        t.finish_images(second.session_id, &longer, &second.ids, &other, &[], &tok);
+        // this image again, with the longer text: the first session, image included
+        let (ids3, spans3) = with_images(&tok, &longer, &[5], &[7]);
+        let (plan, _) = t.plan_images(&longer, &tok, &spans3, &ids3);
+        let from = if plan.base_session_id != 0 { plan.base_session_id } else { plan.session_id };
+        assert_eq!(from, first.session_id);
+        assert!(plan.reused >= (mine[0].0 + mine[0].1) as usize, "with its image: {}", plan.reused);
+        assert_eq!(plan.ids, ids3);
     }
 
     /// The engine's reuse is positional: nothing before the position the plan names is recomputed. A cut
