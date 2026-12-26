@@ -229,6 +229,31 @@ impl Default for Cache {
 
 const CACHE_MAX: usize = 200_000;
 const CACHE_MAX_PIECE: usize = 64;
+const CHUNK: usize = 1 << 16;
+
+fn prompt_cuts(len: usize, spans: &[(usize, usize)], threads: usize) -> Vec<(usize, usize)> {
+    if threads <= 1 || len < 2 * CHUNK || spans.len() < 2 {
+        return Vec::new();
+    }
+    let target = len.div_ceil(threads).max(CHUNK);
+    let mut cuts = Vec::new();
+    let mut next = target;
+    let mut cursor = 0;
+    for (index, &(start, end)) in spans.iter().enumerate() {
+        if start - cursor >= 2 * CHUNK {
+            return Vec::new();
+        }
+        if start >= next && len - start >= CHUNK / 2 {
+            cuts.push((index, start));
+            next = start + target;
+        }
+        cursor = end;
+    }
+    if len - cursor >= 2 * CHUNK {
+        return Vec::new();
+    }
+    cuts
+}
 
 #[inline]
 fn pair_key(a: u32, b: u32) -> u64 {
@@ -357,20 +382,41 @@ impl Tokenizer {
         let Some(spans) = &prompt.special_spans else {
             return self.encode_parallel(&prompt.text, threads);
         };
-        const CHUNK: usize = 1 << 16;
-        let mut out = Vec::with_capacity(prompt.text.len() / 3 + 16);
+        let text = prompt.text.as_str();
+        let cuts = prompt_cuts(text.len(), spans, threads);
+        if cuts.is_empty() {
+            return self.encode_spans(text, spans, 0, threads);
+        }
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(cuts.len());
+            let mut first = 0;
+            let mut start = 0;
+            for (last, end) in cuts {
+                let group = &spans[first..last];
+                handles.push(scope.spawn(move || self.encode_spans(&text[..end], group, start, 1)));
+                first = last;
+                start = end;
+            }
+            let tail = self.encode_spans(text, &spans[first..], start, 1);
+            let mut parts: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+            parts.push(tail);
+            parts.concat()
+        })
+    }
+
+    fn encode_spans(&self, text: &str, spans: &[(usize, usize)], mut cursor: usize, threads: usize) -> Vec<u32> {
+        let mut out = Vec::with_capacity((text.len() - cursor) / 3 + 16);
         let mut cache = Cache::default();
-        let mut cursor = 0usize;
         for &(start, end) in spans {
             if start > cursor {
-                let slice = &prompt.text[cursor..start];
+                let slice = &text[cursor..start];
                 if slice.len() >= 2 * CHUNK && threads > 1 {
                     out.extend(self.encode_plain_parallel(slice, threads));
                 } else {
                     self.encode_plain_with(slice, &mut cache, &mut out);
                 }
             }
-            let tok = &prompt.text[start..end];
+            let tok = &text[start..end];
             if let Some(id) = self.token_id(tok) {
                 out.push(id);
             } else {
@@ -378,8 +424,8 @@ impl Tokenizer {
             }
             cursor = end;
         }
-        if cursor < prompt.text.len() {
-            let slice = &prompt.text[cursor..];
+        if cursor < text.len() {
+            let slice = &text[cursor..];
             if slice.len() >= 2 * CHUNK && threads > 1 {
                 out.extend(self.encode_plain_parallel(slice, threads));
             } else {
@@ -391,7 +437,6 @@ impl Tokenizer {
 
     /// Encode a long plain-text slice (no added tokens) on several threads.
     pub fn encode_plain_parallel(&self, text: &str, threads: usize) -> Vec<u32> {
-        const CHUNK: usize = 1 << 16;
         if text.len() < 2 * CHUNK || threads <= 1 {
             return self.encode_plain(text);
         }
@@ -631,6 +676,61 @@ impl Tokenizer {
     /// Text of a token sequence; invalid UTF-8 is replaced, as the reference decoder does.
     pub fn decode(&self, ids: &[u32]) -> String {
         String::from_utf8_lossy(&self.decode_bytes(ids)).into_owned()
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+    use crate::encoding::{EncodedPrompt, USER_SP};
+
+    #[test]
+    fn prompt_cuts_respect_thread_and_plain_slice_limits() {
+        let spans: Vec<_> = (0..16).map(|index| (index * CHUNK, index * CHUNK + 1)).collect();
+        for threads in [0, 1, 2, 3, 8, 32] {
+            let cuts = prompt_cuts(16 * CHUNK, &spans, threads);
+            assert_eq!(cuts.is_empty(), threads <= 1);
+            assert!(cuts.len() < threads.max(1));
+            for (index, offset) in cuts {
+                assert_eq!(offset, spans[index].0);
+            }
+        }
+        assert!(prompt_cuts(2 * CHUNK - 1, &spans[..2], 8).is_empty());
+        assert_eq!(prompt_cuts(2 * CHUNK, &spans[..2], 8), [(1, CHUNK)]);
+        assert!(prompt_cuts(4 * CHUNK, &spans[2..4], 8).is_empty());
+        assert!(prompt_cuts(5 * CHUNK, &[spans[0], spans[1], spans[4]], 8).is_empty());
+        assert!(prompt_cuts(3 * CHUNK + 1, &spans[..2], 8).is_empty());
+    }
+
+    #[test]
+    fn parallel_prompt_preserves_marked_and_literal_tokens() {
+        let mut vocab: HashMap<_, _> = bytes_to_unicode().into_iter().enumerate()
+            .map(|(id, ch)| (ch.to_string(), id)).collect();
+        vocab.insert("ab".to_owned(), 256);
+        let tok = Tokenizer::from_json(&serde_json::json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": ["a b"]},
+            "added_tokens": [{"id": 257, "content": USER_SP, "special": true, "normalized": false}]
+        }).to_string()).unwrap();
+        let mut text = String::from("prefix 한글");
+        let mut spans = Vec::new();
+        let plain = format!("ab {USER_SP} 🌏\r\n").repeat(100);
+        for turn in 0..96 {
+            for token in [USER_SP, "<unknown>"] {
+                let start = text.len();
+                text.push_str(token);
+                spans.push((start, text.len()));
+            }
+            text.push_str(&turn.to_string());
+            text.push_str(&plain);
+        }
+        assert!(!prompt_cuts(text.len(), &spans, 8).is_empty());
+        let prompt = EncodedPrompt { text, special_spans: Some(spans) };
+        let expected = tok.encode_prompt(&prompt, 1);
+        assert_eq!(expected.iter().filter(|&&id| id == 257).count(), 96);
+        assert_eq!(expected.iter().filter(|&&id| id == 256).count(), 9600);
+        for threads in [2, 3, 8] {
+            assert_eq!(tok.encode_prompt(&prompt, threads), expected);
+        }
     }
 }
 
