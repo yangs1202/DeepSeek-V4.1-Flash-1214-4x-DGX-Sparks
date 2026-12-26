@@ -573,13 +573,14 @@ longer keeps, by their distance d from the history's end E:
 - all of them while d < 8,192 (8 × `--snap-every`);
 - further back, multiples of 2^k × 1,024 while d < 2^k × 8,192: every 2,048 positions out to 16k,
   every 4,096 out to 32k, and so on, four per doubling of d;
+- the window at 10 × `--snap-every` for forks sharing an early prefix (at most one extra block);
 - and the one at the last prompt's end.
 
 A prefill takes only the snapshots that its own prompt's end would keep, and encoder-only snapshots
 are thinned with the rest. So:
 - a restart d back re-prefills at most 2d / 7 positions from the snapshot below it (under 1,024
   within the last 8,192);
-- a session keeps O(log E) snapshots: 16 at 32k, 24 at 128k, 28 at 250k (32, 128 and 245 before);
+- a session keeps O(log E) snapshots: 17 at 32,768, 25 at 131,072 and 29 at 262,144 positions;
 - as E grows, each position's spacing only coarsens, by powers of two, so a dropped snapshot is never
   wanted again.
 

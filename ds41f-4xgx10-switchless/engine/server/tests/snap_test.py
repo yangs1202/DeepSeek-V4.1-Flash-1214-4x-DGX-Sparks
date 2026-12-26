@@ -27,7 +27,7 @@ from serve_test import Engine, compare, load_npy_i32, same, show  # noqa: E402
 def keep_snap(s, E, every=1024):
     """serve.cpp's keep_snap."""
     d, dense = E - s, 8 * every
-    if d < dense:
+    if d < dense or s == 10 * every:
         return True
     g, lim = 2 * every, 2 * dense
     while d >= lim:
@@ -60,7 +60,10 @@ def correctness(e, T, a):
     E = n + len(base['ids'])  # the history: the prompt, then what was decoded (at most this)
     off = n + 20000
     k = 2
-    for d in (300, 2500, 7000, 9500, 15000, 21000, 33000, n - 3000):
+    distances = [300, 2500, 7000, 9500, 15000, 21000, 33000, n - 3000]
+    if n >= 26 * 1024:  # the window at 10 * 1024 would otherwise be thinned
+        distances.extend([n - 10239, n - 10240])
+    for d in distances:
         if d >= n - 200:
             continue
         q = n - d
