@@ -380,7 +380,7 @@ struct Model::Impl {
   void engram_apply_p(int L, int M, int set, int next_set_ag = -1);
   void boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb, const float* pre,
                   bf16* out, int nL, int nh, float* pre_out, float* post_out, float* comb_out);
-  void index_p(int L, int a, int M, bool prepped = false, bool wpf_ready = false, bool async_ag = false);
+  void index_p(int L, int a, int M, bool toa, bool prepped, bool wpf_ready, bool async_ag = false);
   void index_prep_p(int L, int M, bool wpf_ready = false);
   // win_lo >= 0: CED's decoder replay (the window starts at win_lo with nothing before it; layer 20's
   // compressor ran in the encoder chunks)

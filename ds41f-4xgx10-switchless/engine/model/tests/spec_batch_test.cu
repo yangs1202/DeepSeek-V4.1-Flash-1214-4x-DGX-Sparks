@@ -87,6 +87,42 @@ void check_copy() {
   }
 }
 
+// A layer resumed after its index source must read only the rows that source restored.
+void check_index_rows() {
+  using detail::IndexRows;
+  // With scratch reuse only the latest top-k survives. Without it the last slot stages the gather.
+  int live = -1;
+  for (int L = 2; L < 20; ++L) {
+    if (idx_src(L)) live = L;
+    check(index_source(L) == live && live >= 2, "index: encoder consumes the live top-k", L);
+    check(idx_slot(live) >= 0 && idx_slot(live) < kIdxSlots - 1, "index: encoder slot outside gather staging", L);
+  }
+  for (int M : {1, 65, 511, 512, 513, 543, 4096, 4097, 9502, 16384}) {
+    const int Q = detail::q_rows(M);
+    for (int rank = 0; rank < kRanks; ++rank) {
+      // Invert k_idx_gather, including each half's padded AllGather pitch.
+      for (int i = 0; i * kRanks + rank < M; ++i)
+        check(IndexRows::source(i * kRanks + rank, Q) == rank * Q + i, "index: strided gather inverse", M);
+      const int r0 = rank * Q, n = std::clamp(M - r0, 0, Q);
+      for (int L = 2; L < kLayers; ++L) {
+        const int src = index_source(L);
+        const bool stride = detail::strided_index(src, M);
+        check(stride == (L < 20 && M >= 512) && (!stride || n > 0), "index: nonempty strided launch", M);
+        if (!stride) continue;
+        auto verify = [&](bool enabled, int win_lo, bool local) {
+          const auto rows = IndexRows::plan(detail::token_owner_attn(enabled, src, M, win_lo), M, r0, n);
+          check(detail::token_owner_attn(enabled, L, M, win_lo) == local &&
+                    rows.first == (local ? r0 : 0) && rows.count == (local ? n : M),
+                "index: restore exactly the consumer's rows", L);
+        };
+        verify(true, -1, true);
+        verify(false, -1, false);
+        verify(true, 0, false);
+      }
+    }
+  }
+}
+
 // Exercise the actual in-place gather descriptors without launching a collective.
 // Every remote window read, snapshot and ring writeback must see the same rows
 // as a full gather. Deliberately include positions straddling owner boundaries.
@@ -142,6 +178,7 @@ void check_swa() {
 }  // namespace
 
 int main() {
+  check_index_rows();
   check_swa();
   check_copy();
   constexpr int kIters = 20000;
