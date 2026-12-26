@@ -124,13 +124,18 @@ class CopyIndex {
     const int32_t* g = tail + tn - kGram;
     if ((g[0] | g[1] | g[2] | g[3]) < 0) return -1;
     int best = -1;
-    int e = head_[hash(g) & ((uint32_t)head_.size() - 1)];
-    for (int walk = 0; e >= 0 && walk < kChain; e = prev_[e], ++walk) {
+    int next = head_[hash(g) & ((uint32_t)head_.size() - 1)];
+    for (int walk = 0; next >= 0 && walk < kChain; ++walk) {
+      const int e = next;
+      next = prev_[e];
       if (e + 1 >= n_ || e >= below) continue;
       if (std::memcmp(c + e - kGram + 1, g, kGram * 4) != 0) continue;
       int l = kGram;
       while (l < tn && l < kBack && e - l >= 0 && c[e - l] == tail[tn - 1 - l] && c[e - l] >= 0) ++l;
-      if (l > *len || (l == *len && near >= 0 && e + 1 >= near)) *len = l, best = e + 1;
+      if (l > *len || (l == *len && near >= 0 && e + 1 >= near)) {
+        *len = l, best = e + 1;
+        if (l == std::min(tn, kBack) && (near < 0 || next + 1 < near)) break;
+      }
     }
     return best;
   }
