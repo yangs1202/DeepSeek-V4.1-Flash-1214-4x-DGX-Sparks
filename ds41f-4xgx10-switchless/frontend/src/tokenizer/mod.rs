@@ -517,6 +517,8 @@ impl Tokenizer {
         let start = out.len();
         if piece.len() <= 48 {
             self.bpe_small(piece, out);
+        } else if piece.len() >= 256 && piece.iter().all(|&b| b == piece[0]) {
+            self.bpe_repeated(self.byte_ids[piece[0] as usize], piece.len(), out);
         } else {
             self.bpe_large(piece, out);
         }
@@ -561,16 +563,17 @@ impl Tokenizer {
         out.extend_from_slice(&sym[..n]);
     }
 
+    // Keep the ordinary byte-to-id conversion and heap loop together, and both
+    // large-piece paths out of the hot small-piece and cache code.
+    #[inline(never)]
     fn bpe_large(&self, piece: &[u8], out: &mut Vec<u32>) {
-        if piece.iter().all(|&b| b == piece[0]) {
-            self.bpe_repeated(self.byte_ids[piece[0] as usize], piece.len(), out);
-        } else {
-            self.bpe_heap(piece.iter().map(|&b| self.byte_ids[b as usize]).collect(), out);
-        }
+        let id = piece.iter().map(|&b| self.byte_ids[b as usize]).collect();
+        self.bpe_heap(id, out);
     }
 
     /// Batch leftmost pairs of equal rank in a uniform run. Each odd round leaves
     /// one unpaired symbol in front of the suffix from earlier rounds.
+    #[inline(never)]
     fn bpe_repeated(&self, mut id: u32, mut n: usize, out: &mut Vec<u32>) {
         let mut tail = Vec::new();
         while n >= 2 {
@@ -602,6 +605,7 @@ impl Tokenizer {
     }
 
     /// Heap-based BPE for long pieces, as `tokenizers`' Word::merge_all: min (rank, position) first.
+    #[inline(always)]
     fn bpe_heap(&self, mut id: Vec<u32>, out: &mut Vec<u32>) {
         let n = id.len();
         let mut prev: Vec<isize> = (0..n as isize).map(|i| i - 1).collect();
@@ -747,7 +751,7 @@ mod tests {
                 "model": {"type": "BPE", "vocab": vocab, "merges": merges},
                 "added_tokens": []
             }).to_string()).unwrap();
-            for n in (47..=129).chain([255, 256, 257, 4095, 4096, 4097]) {
+            for n in (47..=129).chain(255..=271).chain([4095, 4096, 4097]) {
                 let mut expected = vec![0];
                 tok.bpe_heap(vec![b'a' as u32; n], &mut expected);
                 let mut actual = vec![0];
