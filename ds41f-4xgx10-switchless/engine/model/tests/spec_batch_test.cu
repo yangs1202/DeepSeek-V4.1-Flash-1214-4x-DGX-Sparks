@@ -13,6 +13,7 @@
 #include "model/spec_batch.h"
 #include "model/v18_flags.h"
 #include "server/copy.h"
+#include "server/weave.h"
 
 using namespace model;
 using namespace model::ops;
@@ -84,6 +85,35 @@ void check_copy() {
     check(srv::CopyKnobs::get().self ? (n == 1 && token == 5) : n == 0, "copy: private history", r);
     src.init(&prompt, fork, 7, a[0], {});
     check(!src.ready(1), "copy: restart drops generated suffixes", r);
+  }
+}
+
+void check_prefill_transitions() {
+  // TOA starts before strided indexing.
+  for (int M : {63, 64, 65, 511})
+    check(detail::token_owner_attn(true, 2, M, -1) == (M >= 64) &&
+              !detail::token_owner_attn(false, 2, M, -1) && !detail::strided_index(2, M),
+          "index: independent TOA threshold", M);
+
+  // Leaving a full CED replay at the tail can take the first chunk below the stride threshold.
+  const int chunks[][2] = {{512, 512}, {513, 385}, {639, 511}, {640, 512}};
+  for (const auto& [rem, expected] : chunks) {
+    const int M = srv::weave::ced_chunk_rows(rem, 512, detail::kReplay);
+    check(M == expected && detail::token_owner_attn(true, 2, M, -1) &&
+              detail::strided_index(2, M) == (expected == 512),
+          "index: stride after CED tail adjustment", rem);
+  }
+
+  // At 585 rows the second slice must pass the Engram boundary at L14 before yielding.
+  uint64_t mask = 0;
+  for (int L = 0; L < kLayers; ++L)
+    if (engram_layer(L)) mask |= uint64_t(1) << L;
+  for (int M : {585, 586}) {
+    const int next = srv::weave::slice_end(true, false, 0, M, 20, mask);
+    const int end = srv::weave::slice_end(true, false, next, M, 20, mask);
+    check(next == (M == 585 ? 7 : 6) && index_source(next) == 2 &&
+              end == (M == 585 ? 15 : 12) && index_source(end) == (M == 585 ? 14 : 8),
+          "index: source layer after each slice", M);
   }
 }
 
@@ -178,6 +208,7 @@ void check_swa() {
 }  // namespace
 
 int main() {
+  check_prefill_transitions();
   check_index_rows();
   check_swa();
   check_copy();
