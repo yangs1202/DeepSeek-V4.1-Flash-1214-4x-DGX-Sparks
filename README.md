@@ -26,6 +26,7 @@ upstream 대비 수정한 것:
 | `f114ab4` | `ds41f-4xgx10-switchless/frontend/src/encoding.rs`, `server.rs` | 모델이 tool call 한 건 안에서 같은 parameter 이름을 두 번 쓰면 호출 전체를 버리고 DSML 태그가 본문(content)으로 새던 문제. 호출은 유지하고 마지막 값을 쓴다. |
 | `c7ad0db` | `ds41f-4xgx10-switchless/frontend/src/session.rs` | 클라이언트가 이미 보낸 이미지를 다시 인코딩해 보내면(스크린샷 재압축 등) 그 세션의 prefix를 전혀 재사용하지 못하고 전체를 cold prefill하던 문제. 달라진 첫 이미지 직전까지는 재사용한다. |
 | `perf(frontend): find the last user once per render` | `ds41f-4xgx10-switchless/frontend/src/encoding.rs` | tool 호출이 길게 이어질 때 메시지마다 마지막 사용자 위치를 다시 찾던 문제. 렌더링 직전에 최종 메시지 배열에서 한 번만 찾는다. |
+| `perf(frontend): batch BPE merges for repeated bytes` | `ds41f-4xgx10-switchless/frontend/src/tokenizer/mod.rs` | 같은 바이트가 길게 반복되는 조각에서 병합 순서가 보장되는 쌍을 한꺼번에 처리해 CPU 토큰화 시간을 줄인다. |
 
 작업 규칙과 upstream 동기화 절차는 [AGENTS.md](AGENTS.md)에 있다.
 
