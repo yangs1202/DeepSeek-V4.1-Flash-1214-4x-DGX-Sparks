@@ -1,0 +1,26 @@
+name: Frontend
+
+on:
+  pull_request:
+    paths:
+      - 'ds41f-4xgx10-switchless/frontend/**'
+      - '.github/workflows/frontend.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ds41f-4xgx10-switchless/frontend
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Run tests without model files
+        run: cargo test --locked
+      - name: Build release
+        run: cargo build --release --locked
