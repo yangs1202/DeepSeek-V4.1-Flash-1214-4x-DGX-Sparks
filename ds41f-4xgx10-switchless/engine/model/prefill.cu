@@ -656,8 +656,8 @@ __global__ void __launch_bounds__(160) k_idx_gather(const uint8_t* __restrict__ 
   if (t == 0) pos_s[i] = pos[row];
 }
 
-__global__ void __launch_bounds__(128) k_idx_unperm(const int* __restrict__ src, int* __restrict__ dst, int Q) {
-  const int row = blockIdx.x, t = threadIdx.x;
+__global__ void __launch_bounds__(128) k_idx_unperm(const int* __restrict__ src, int* __restrict__ dst, int Q, int r0) {
+  const int row = r0 + blockIdx.x, t = threadIdx.x;
   const int r = row & (kRanks - 1), i = row / kRanks;
   // kIdxTopk = 512 ints = 128 uint4s
   reinterpret_cast<uint4*>(dst + (size_t)row * kIdxTopk)[t] =
@@ -705,7 +705,7 @@ void Model::Impl::index_prep_p(int L, int M, bool wpf_ready) {
 
 // An index layer's top-k (layer 20: also the candidate pool) for this rank's rows, all-gathered into
 // the layer's slot. On entry qq/qs hold every row's queries' act_quant and y this rank's normed input.
-void Model::Impl::index_p(int L, int a, int M, bool prepped, bool wpf_ready, bool async_ag) {
+void Model::Impl::index_p(int L, int a, int M, bool toa, bool prepped, bool wpf_ready, bool async_ag) {
   NVTX_RANGE("index L%02d", L);
   Prefill& p = *pf;
   const int Q = p.rq, r0 = p.r0, n = p.n;
@@ -728,12 +728,11 @@ void Model::Impl::index_p(int L, int a, int M, bool prepped, bool wpf_ready, boo
     if (async_ag) {
       CUDA_CHECK(cudaEventRecord(p.ev_grp[0], st));
       CUDA_CHECK(cudaStreamWaitEvent(p.cs, p.ev_grp[0], 0));
-      comm::allgather(ch, p.topk_mine, tmp, (size_t)Q * kIdxTopk * 4, p.cs);
-      k_idx_unperm<<<M, 128, 0, p.cs>>>(tmp, p.topk[slot], Q);
-    } else {
-      comm::allgather(ch, p.topk_mine, tmp, (size_t)Q * kIdxTopk * 4, st);
-      k_idx_unperm<<<M, 128, 0, st>>>(tmp, p.topk[slot], Q);
     }
+    const cudaStream_t ag_st = async_ag ? p.cs : st;
+    comm::allgather(ch, p.topk_mine, tmp, (size_t)Q * kIdxTopk * 4, ag_st);
+    // Encoder layers sharing this index use the same TOA rows, at their original offsets.
+    k_idx_unperm<<<toa ? n : M, 128, 0, ag_st>>>(tmp, p.topk[slot], Q, toa ? r0 : 0);
     CUDA_CHECK(cudaGetLastError());
     return;
   }
@@ -1043,7 +1042,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     if (!wqb_ov_qkv) {
       if (do_idx_prep) index_prep_p(L, M, fuse_wpf);
       rs_join(p, st);
-      if (idx_src(L)) index_p(L, a, M, do_idx_prep, fuse_wpf, wqb_ov_idx);
+      if (idx_src(L)) index_p(L, a, M, toa, do_idx_prep, fuse_wpf, wqb_ov_idx);
       if (wqb_ov_idx) {
         if (prof) pev_rec(1, st);
         run_local_wqb();
@@ -1169,7 +1168,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
   if (do_idx_prep) index_prep_p(L, M, fuse_wpf);
   rs_join(p, st);
-  if (idx_src(L)) index_p(L, a, M, do_idx_prep, fuse_wpf);
+  if (idx_src(L)) index_p(L, a, M, toa, do_idx_prep, fuse_wpf);
   // attention over the window and the selected compressed entries
   const int kmax = L < 2 ? 0 : kIdxTopk;
   const int* tk = L < 2 ? nullptr : p.topk[idx_slot(index_source(L))];
