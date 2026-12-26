@@ -562,6 +562,8 @@ impl Tokenizer {
         let start = out.len();
         if piece.len() <= 48 {
             self.bpe_small(piece, out);
+        } else if piece.len() >= 256 && piece.iter().all(|&b| b == piece[0]) {
+            self.bpe_repeated(self.byte_ids[piece[0] as usize], piece.len(), out);
         } else {
             self.bpe_large(piece, out);
         }
@@ -606,10 +608,51 @@ impl Tokenizer {
         out.extend_from_slice(&sym[..n]);
     }
 
-    /// Heap-based BPE for long pieces, as `tokenizers`' Word::merge_all: min (rank, position) first.
+    // Keep the ordinary byte-to-id conversion and heap loop together, and both
+    // large-piece paths out of the hot small-piece and cache code.
+    #[inline(never)]
     fn bpe_large(&self, piece: &[u8], out: &mut Vec<u32>) {
-        let n = piece.len();
-        let mut id: Vec<u32> = piece.iter().map(|&b| self.byte_ids[b as usize]).collect();
+        let id = piece.iter().map(|&b| self.byte_ids[b as usize]).collect();
+        self.bpe_heap(id, out);
+    }
+
+    /// Batch leftmost pairs of equal rank in a uniform run. Each odd round leaves
+    /// one unpaired symbol in front of the suffix from earlier rounds.
+    #[inline(never)]
+    fn bpe_repeated(&self, mut id: u32, mut n: usize, out: &mut Vec<u32>) {
+        let mut tail = Vec::new();
+        while n >= 2 {
+            let Some(&(rank, merged)) = self.merges.get(&pair_key(id, id)) else {
+                if tail.is_empty() {
+                    out.resize(out.len() + n, id);
+                    return;
+                }
+                break;
+            };
+            // A suffix pair or a newly formed pair can preempt the next (id, id).
+            // Resume the heap before this round if its merges may interleave.
+            let earlier = |a, b| self.merges.get(&pair_key(a, b)).is_some_and(|&(r, _)| r <= rank);
+            if earlier(merged, id) || earlier(merged, merged)
+                || tail.first().is_some_and(|&t| earlier(id, t))
+                || tail.windows(2).any(|w| earlier(w[0], w[1]))
+            {
+                break;
+            }
+            if n % 2 != 0 {
+                tail.insert(0, id);
+            }
+            n /= 2;
+            id = merged;
+        }
+        let mut ids = vec![id; n];
+        ids.extend(tail);
+        self.bpe_heap(ids, out);
+    }
+
+    /// Heap-based BPE for long pieces, as `tokenizers`' Word::merge_all: min (rank, position) first.
+    #[inline(always)]
+    fn bpe_heap(&self, mut id: Vec<u32>, out: &mut Vec<u32>) {
+        let n = id.len();
         let mut prev: Vec<isize> = (0..n as isize).map(|i| i - 1).collect();
         let mut next: Vec<isize> = (0..n as isize).map(|i| if i + 1 < n as isize { i + 1 } else { -1 }).collect();
         let mut alive = vec![true; n];
@@ -779,6 +822,41 @@ impl StreamDecoder {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_pieces_match_heap() {
+        let mut vocab: HashMap<_, _> = bytes_to_unicode().into_iter().enumerate()
+            .map(|(id, c)| (c.to_string(), id)).collect();
+        for n in 2..=8 {
+            vocab.insert("a".repeat(n), 256 + n);
+        }
+        for merges in [
+            &[][..],
+            &["a a", "aa aa", "aaaa aaaa", "aa a", "aaaa aaa"],
+            // Earlier-ranked pairs at the run boundary, inside the tail, or created mid-round.
+            &["a a", "aa a", "aa aa"],
+            &["a a", "aa aa", "aa a", "aaaa aaa", "aaaa aaaa"],
+            &["aa a", "a a", "aa aa"],
+            &["aa aa", "aaaa a", "a a"],
+        ] {
+            let tok = Tokenizer::from_json(&serde_json::json!({
+                "model": {"type": "BPE", "vocab": vocab, "merges": merges},
+                "added_tokens": []
+            }).to_string()).unwrap();
+            for n in (47..=129).chain(255..=271).chain([4095, 4096, 4097]) {
+                let mut expected = vec![0];
+                tok.bpe_heap(vec![b'a' as u32; n], &mut expected);
+                let mut actual = vec![0];
+                tok.bpe_piece(&vec![b'a'; n], &mut Cache::default(), &mut actual);
+                assert_eq!(actual, expected, "n={n}, merges={merges:?}");
             }
         }
     }
