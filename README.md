@@ -11,6 +11,25 @@
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
 </p>
 
+## 이 fork에 대하여
+
+이 저장소는 [MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks)를 fork한 것이다. upstream 릴리스를 그대로 받아오고, 그 위에 우리 운영 환경(4x DGX Spark, switchless ring)에서 필요했던 수정만 얹는다. 아래 본문은 upstream README 그대로다.
+
+- **기준 버전:** upstream v1.8 (`bf49b60`)
+- **`main` 브랜치:** upstream 릴리스 + 아래 수정. upstream 새 릴리스를 받을 때마다 그 위에 다시 얹으므로 `main`의 이력은 바뀔 수 있다.
+- **upstream과의 관계:** 받아오기만 한다. 이 fork의 수정은 upstream에 PR로 올리지 않는다.
+
+upstream 대비 수정한 것:
+
+| 커밋 | 파일 | 내용 |
+|---|---|---|
+| `f114ab4` | `ds41f-4xgx10-switchless/frontend/src/encoding.rs`, `server.rs` | 모델이 tool call 한 건 안에서 같은 parameter 이름을 두 번 쓰면 호출 전체를 버리고 DSML 태그가 본문(content)으로 새던 문제. 호출은 유지하고 마지막 값을 쓴다. |
+| `c7ad0db` | `ds41f-4xgx10-switchless/frontend/src/session.rs` | 클라이언트가 이미 보낸 이미지를 다시 인코딩해 보내면(스크린샷 재압축 등) 그 세션의 prefix를 전혀 재사용하지 못하고 전체를 cold prefill하던 문제. 달라진 첫 이미지 직전까지는 재사용한다. |
+
+작업 규칙과 upstream 동기화 절차는 [AGENTS.md](AGENTS.md)에 있다.
+
+---
+
 Serve [**DeepSeek-V4.1-Flash-1214**](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at native FP8/FP4 precision with **16M total live KV** (16 × 1M context slots) on four NVIDIA DGX Sparks (GB10, 128 GB each) at tensor-parallel 4, over either a **200G ConnectX-7 RoCE switch** (`./start.sh`) or a **switchless 4-box ConnectX-7 ring** (`./start-switchless.sh`).
 
 ```
