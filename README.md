@@ -29,6 +29,7 @@ upstream 대비 수정한 것:
 | `perf(frontend): batch BPE merges for repeated bytes` | `ds41f-4xgx10-switchless/frontend/src/tokenizer/mod.rs` | 같은 바이트가 길게 반복되는 조각에서 병합 순서가 보장되는 쌍을 한꺼번에 처리해 CPU 토큰화 시간을 줄인다. |
 | `perf(engine): stop copy index walks at the best possible match` | `ds41f-4xgx10-switchless/engine/server/copy.h` | 반복 입력에서 최대 길이를 찾고 `near` 기준으로 더 나은 동률 후보도 없으면 복사 후보 탐색을 끝낸다. |
 | `perf(frontend): parallelize 1214 tokenization across control spans` | `ds41f-4xgx10-switchless/frontend/src/tokenizer/mod.rs` | 1214에서 짧은 메시지가 쌓인 긴 대화를 제어 토큰 경계로 나눠 병렬로 토큰화한다. 이 경로의 추가 작업자는 프로세스 전체에서 최대 15개다. 요청마다 남은 작업자의 절반(올림)까지 배정하고, 확보하지 못하면 기다리지 않고 직렬 처리한다. 각 작업의 BPE 캐시는 2,048개 항목으로 제한한다. 128 KiB 이상의 일반 텍스트 구간이 있으면 이 제한과 별개인 기존 구간별 병렬 처리를 유지한다. |
+| `perf(frontend): compare long 1214 session prefixes in blocks` | `ds41f-4xgx10-switchless/frontend/src/session.rs` | 1214 텍스트 요청에서 세션을 찾을 때 첫 32개 토큰 ID가 일치하면 이후 16개씩 비교한다. 차이가 있는 블록에서는 첫 불일치 위치를 찾아 정확한 재사용 길이를 유지하고, 긴 대화가 겹칠 때 세션 테이블의 잠금 시간을 줄인다. |
 
 작업 규칙과 upstream 동기화 절차는 [AGENTS.md](AGENTS.md)에 있다.
 
