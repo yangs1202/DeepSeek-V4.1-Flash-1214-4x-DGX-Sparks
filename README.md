@@ -31,6 +31,7 @@ upstream 대비 수정한 것:
 | `perf(frontend): parallelize 1214 tokenization across control spans` | `ds41f-4xgx10-switchless/frontend/src/tokenizer/mod.rs` | 1214에서 짧은 메시지가 쌓인 긴 대화를 제어 토큰 경계로 나눠 병렬로 토큰화한다. 이 경로의 추가 작업자는 프로세스 전체에서 최대 15개다. 요청마다 남은 작업자의 절반(올림)까지 배정하고, 확보하지 못하면 기다리지 않고 직렬 처리한다. 각 작업의 BPE 캐시는 2,048개 항목으로 제한한다. 128 KiB 이상의 일반 텍스트 구간이 있으면 이 제한과 별개인 기존 구간별 병렬 처리를 유지한다. |
 | `perf(frontend): compare long 1214 session prefixes in blocks` | `ds41f-4xgx10-switchless/frontend/src/session.rs` | 1214 텍스트 요청에서 세션을 찾을 때 첫 32개 토큰 ID가 일치하면 이후 16개씩 비교한다. 차이가 있는 블록에서는 첫 불일치 위치를 찾아 정확한 재사용 길이를 유지하고, 긴 대화가 겹칠 때 세션 테이블의 잠금 시간을 줄인다. |
 | `perf(frontend): reuse processed messages when rendering prompts` | `ds41f-4xgx10-switchless/frontend/src/encoding.rs` | 1214 긴 대화를 렌더링하기 직전에 메시지 배열을 두 번 깊게 복사하던 문제. 이미지 처리가 끝난 배열을 렌더러로 넘겨 재사용한다. |
+| `perf(frontend): move merged messages into image processing` | `ds41f-4xgx10-switchless/frontend/src/encoding.rs` | 1017과 1214에서 이미지 처리 전에 병합한 메시지를 다시 복사하던 문제. 정렬한 메시지를 이동하고 블록 배열은 빌려 읽는다. |
 
 작업 규칙과 upstream 동기화 절차는 [AGENTS.md](AGENTS.md)에 있다.
 

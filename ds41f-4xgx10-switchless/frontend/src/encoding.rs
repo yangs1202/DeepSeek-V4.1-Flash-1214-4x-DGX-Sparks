@@ -637,10 +637,13 @@ fn validate_no_image_sp_tokens(msg: &Value) -> Result<(), EncodeError> {
 
 /// encoding.py process_image_messages: list content becomes content_blocks, images become placeholders.
 pub fn process_image_messages(messages: &[Value]) -> Result<(Vec<Value>, Vec<Value>), EncodeError> {
+    process_image_messages_owned(messages.iter().cloned())
+}
+
+fn process_image_messages_owned(messages: impl IntoIterator<Item = Value>) -> Result<(Vec<Value>, Vec<Value>), EncodeError> {
     let mut processed = Vec::new();
     let mut images = Vec::new();
-    for msg in messages {
-        let mut msg = msg.clone();
+    for mut msg in messages {
         if !msg.is_object() {
             return Err(err("message must be an object"));
         }
@@ -650,8 +653,8 @@ pub fn process_image_messages(messages: &[Value]) -> Result<(Vec<Value>, Vec<Val
             obj_mut(&mut msg).insert("content_blocks".into(), c);
         }
         if truthy(get(&msg, "content_blocks")) {
-            let blocks = get(&msg, "content_blocks").unwrap().as_array().cloned().ok_or_else(|| err("content_blocks must be a list"))?;
-            let (nb, imgs) = process_image_blocks(&blocks)?;
+            let blocks = get(&msg, "content_blocks").unwrap().as_array().ok_or_else(|| err("content_blocks must be a list"))?;
+            let (nb, imgs) = process_image_blocks(blocks)?;
             images.extend(imgs);
             let needs_content = !matches!(get(&msg, "content"), Some(Value::String(_)));
             if needs_content {
@@ -1130,8 +1133,8 @@ pub fn encode_messages_prompt(messages: &[Value], o: &EncodeOptions) -> Result<(
         let mut all: Vec<Value> = context.iter().cloned().chain(merge_tool_messages(messages, o.encoding)).collect();
         sort_tool_results_by_call_order(&mut all); // in place, so the context comes out sorted too
         let merged = all.split_off(context.len());
-        let context = if all.is_empty() { Vec::new() } else { process_image_messages(&all)?.0 };
-        let (processed, images) = process_image_messages(&merged)?;
+        let context = process_image_messages_owned(all)?.0;
+        let (processed, images) = process_image_messages_owned(merged)?;
         let prompt = encode_messages_text(processed, o, context)?;
         return Ok((prompt, images));
     }
@@ -2480,6 +2483,26 @@ impl StreamParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_processing_preserves_borrowed_messages_and_checks_placeholders() {
+        let mut msgs = vec![json!({"role":"user","content":[
+            {"type":"text","text":"plain","_special_image":true},
+            {"type":"image_url","image_url":{"url":"first"}}
+        ]})];
+        let (processed, images) = process_image_messages(&msgs).unwrap();
+        assert_eq!(msgs[0]["content"][0]["_special_image"], true);
+        assert!(processed[0]["content_blocks"][0].get("_special_image").is_none());
+        assert_eq!(processed[0]["content_blocks"][1]["text"], IMAGE_PLACEHOLDER);
+        assert_eq!(images, vec![json!({"type":"image","url":"first"})]);
+        assert_eq!(process_image_messages_owned(msgs.clone()).unwrap(), (processed, images));
+
+        msgs[0]["content"][0]["text"] = json!(IMAGE_PLACEHOLDER);
+        msgs.push(Value::Null);
+        let error = process_image_messages(&msgs).unwrap_err();
+        assert!(error.0.contains("Text block contains the image placeholder"));
+        assert_eq!(process_image_messages_owned(msgs).unwrap_err(), error);
+    }
 
     #[test]
     fn last_user_after_dropping_messages() {
