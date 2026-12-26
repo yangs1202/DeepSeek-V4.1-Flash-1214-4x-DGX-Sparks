@@ -1062,25 +1062,31 @@ fn drop_thinking_messages(messages: &[Value], enc: Encoding) -> Result<Vec<Value
 
 /// encoding.py _encode_messages_text. V4.1's merges the tool messages and sorts the results here;
 /// 1017+/1214's gets them merged and sorted (encode_messages).
-fn encode_messages_text(messages: &[Value], o: &EncodeOptions, context: &[Value]) -> Result<EncodedPrompt, EncodeError> {
+fn encode_messages_text(messages: Vec<Value>, o: &EncodeOptions, context: Vec<Value>) -> Result<EncodedPrompt, EncodeError> {
     let enc = o.encoding;
     let (messages, context): (Vec<Value>, Vec<Value>) = if enc == Encoding::V41 {
-        let merged = merge_tool_messages(messages, enc);
+        let merged = merge_tool_messages(&messages, enc);
         let mut all: Vec<Value> = context.iter().cloned().chain(merged).collect();
         sort_tool_results_by_call_order(&mut all);
         let messages: Vec<Value> = all.split_off(context.len());
         let context: Vec<Value> = if context.is_empty() {
             Vec::new()
         } else {
-            let mut c = merge_tool_messages(context, enc);
+            let mut c = merge_tool_messages(&context, enc);
             sort_tool_results_by_call_order(&mut c);
             c
         };
         (messages, context)
     } else {
-        (messages.to_vec(), context.to_vec())
+        (messages, context)
     };
-    let mut full: Vec<Value> = context.iter().cloned().chain(messages.iter().cloned()).collect();
+    // Only the context is needed separately when dropping thinking messages.
+    let message_count = messages.len();
+    let mut full = if context.is_empty() {
+        messages
+    } else {
+        context.iter().cloned().chain(messages).collect()
+    };
 
     let mut prompt = PromptBuf::new();
     if o.add_default_bos_token && context.is_empty() {
@@ -1094,7 +1100,7 @@ fn encode_messages_text(messages: &[Value], o: &EncodeOptions, context: &[Value]
         let n = full.len() as isize - drop_thinking_messages(&context, enc)?.len() as isize;
         (n, full.len() as isize - n)
     } else {
-        (messages.len() as isize, context.len() as isize)
+        (message_count as isize, context.len() as isize)
     };
     // Use the final indices after dropping messages. An empty render must not validate the context.
     let last_user = if num_to_render > 0 { find_last_user_index(&full, enc)? } else { None };
@@ -1126,7 +1132,7 @@ pub fn encode_messages_prompt(messages: &[Value], o: &EncodeOptions) -> Result<(
         let merged = all.split_off(context.len());
         let context = if all.is_empty() { Vec::new() } else { process_image_messages(&all)?.0 };
         let (processed, images) = process_image_messages(&merged)?;
-        let prompt = encode_messages_text(&processed, o, &context)?;
+        let prompt = encode_messages_text(processed, o, context)?;
         return Ok((prompt, images));
     }
     let context = match o.context {
@@ -1134,7 +1140,7 @@ pub fn encode_messages_prompt(messages: &[Value], o: &EncodeOptions) -> Result<(
         _ => Vec::new(),
     };
     let (processed, images) = process_image_messages(messages)?;
-    let prompt = encode_messages_text(&processed, o, &context)?;
+    let prompt = encode_messages_text(processed, o, context)?;
     Ok((prompt, images))
 }
 
