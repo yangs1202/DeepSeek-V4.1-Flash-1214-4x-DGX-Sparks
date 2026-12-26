@@ -219,23 +219,28 @@ pub struct Tokenizer {
 /// Per-thread memo of piece → ids.
 pub struct Cache {
     map: FxHashMap<Box<[u8]>, Box<[u32]>>,
+    limit: usize,
 }
 
 impl Default for Cache {
     fn default() -> Self {
-        Cache { map: FxHashMap::default() }
+        Cache { map: FxHashMap::default(), limit: CACHE_MAX }
     }
 }
 
 const CACHE_MAX: usize = 200_000;
 const CACHE_MAX_PIECE: usize = 64;
 const CHUNK: usize = 1 << 16;
+const MAX_SPAN_WORKERS: usize = 15;
+const SPAN_CACHE_MAX: usize = 2048;
+static SPAN_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_SPAN_WORKERS);
 
 fn prompt_cuts(len: usize, spans: &[(usize, usize)], threads: usize) -> Vec<(usize, usize)> {
     if threads <= 1 || len < 2 * CHUNK || spans.len() < 2 {
         return Vec::new();
     }
-    let target = len.div_ceil(threads).max(CHUNK);
+    let budget = SPAN_WORKERS.available_permits().div_ceil(2).max(1);
+    let target = len.div_ceil(threads.min(budget + 1)).max(CHUNK);
     let mut cuts = Vec::new();
     let mut next = target;
     let mut cursor = 0;
@@ -385,28 +390,31 @@ impl Tokenizer {
         let text = prompt.text.as_str();
         let cuts = prompt_cuts(text.len(), spans, threads);
         if cuts.is_empty() {
-            return self.encode_spans(text, spans, 0, threads);
+            return self.encode_spans(text, spans, 0, threads, CACHE_MAX);
         }
+        let Ok(_workers) = SPAN_WORKERS.try_acquire_many(cuts.len() as u32) else {
+            return self.encode_spans(text, spans, 0, 1, SPAN_CACHE_MAX);
+        };
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(cuts.len());
             let mut first = 0;
             let mut start = 0;
             for (last, end) in cuts {
                 let group = &spans[first..last];
-                handles.push(scope.spawn(move || self.encode_spans(&text[..end], group, start, 1)));
+                handles.push(scope.spawn(move || self.encode_spans(&text[..end], group, start, 1, SPAN_CACHE_MAX)));
                 first = last;
                 start = end;
             }
-            let tail = self.encode_spans(text, &spans[first..], start, 1);
+            let tail = self.encode_spans(text, &spans[first..], start, 1, SPAN_CACHE_MAX);
             let mut parts: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
             parts.push(tail);
             parts.concat()
         })
     }
 
-    fn encode_spans(&self, text: &str, spans: &[(usize, usize)], mut cursor: usize, threads: usize) -> Vec<u32> {
+    fn encode_spans(&self, text: &str, spans: &[(usize, usize)], mut cursor: usize, threads: usize, limit: usize) -> Vec<u32> {
         let mut out = Vec::with_capacity((text.len() - cursor) / 3 + 16);
-        let mut cache = Cache::default();
+        let mut cache = Cache { limit, ..Cache::default() };
         for &(start, end) in spans {
             if start > cursor {
                 let slice = &text[cursor..start];
@@ -568,7 +576,10 @@ impl Tokenizer {
             self.bpe_large(piece, out);
         }
         if piece.len() <= CACHE_MAX_PIECE {
-            if cache.map.len() >= CACHE_MAX {
+            if cache.map.len() >= cache.limit {
+                if cache.limit < CACHE_MAX {
+                    return;
+                }
                 cache.map.clear();
             }
             cache.map.insert(piece.into(), out[start..].into());
@@ -730,10 +741,11 @@ mod prompt_tests {
     #[test]
     fn prompt_cuts_respect_thread_and_plain_slice_limits() {
         let spans: Vec<_> = (0..16).map(|index| (index * CHUNK, index * CHUNK + 1)).collect();
-        for threads in [0, 1, 2, 3, 8, 32] {
+        for threads in [0, 1, 2, 3, 8, 32, usize::MAX] {
             let cuts = prompt_cuts(16 * CHUNK, &spans, threads);
             assert_eq!(cuts.is_empty(), threads <= 1);
             assert!(cuts.len() < threads.max(1));
+            assert!(cuts.len() <= MAX_SPAN_WORKERS);
             for (index, offset) in cuts {
                 assert_eq!(offset, spans[index].0);
             }
@@ -745,15 +757,19 @@ mod prompt_tests {
         assert!(prompt_cuts(3 * CHUNK + 1, &spans[..2], 8).is_empty());
     }
 
-    #[test]
-    fn parallel_prompt_preserves_marked_and_literal_tokens() {
+    fn prompt_tokenizer() -> Tokenizer {
         let mut vocab: HashMap<_, _> = bytes_to_unicode().into_iter().enumerate()
             .map(|(id, ch)| (ch.to_string(), id)).collect();
         vocab.insert("ab".to_owned(), 256);
-        let tok = Tokenizer::from_json(&serde_json::json!({
+        Tokenizer::from_json(&serde_json::json!({
             "model": {"type": "BPE", "vocab": vocab, "merges": ["a b"]},
             "added_tokens": [{"id": 257, "content": USER_SP, "special": true, "normalized": false}]
-        }).to_string()).unwrap();
+        }).to_string()).unwrap()
+    }
+
+    #[test]
+    fn parallel_prompt_preserves_marked_and_literal_tokens_under_contention() {
+        let tok = prompt_tokenizer();
         let mut text = String::from("prefix 한글");
         let mut spans = Vec::new();
         let plain = format!("ab {USER_SP} 🌏\r\n").repeat(100);
@@ -771,9 +787,44 @@ mod prompt_tests {
         let expected = tok.encode_prompt(&prompt, 1);
         assert_eq!(expected.iter().filter(|&&id| id == 257).count(), 96);
         assert_eq!(expected.iter().filter(|&&id| id == 256).count(), 9600);
-        for threads in [2, 3, 8] {
+        for threads in [2, 3, 8, usize::MAX] {
             assert_eq!(tok.encode_prompt(&prompt, threads), expected);
         }
+        let spans = prompt.special_spans.as_ref().unwrap();
+        let held = SPAN_WORKERS.try_acquire_many((MAX_SPAN_WORKERS - 2) as u32).unwrap();
+        assert_eq!(prompt_cuts(prompt.text.len(), spans, 8).len(), 1);
+        assert_eq!(tok.encode_prompt(&prompt, 8), expected);
+        assert_eq!(SPAN_WORKERS.available_permits(), 2);
+        let last = SPAN_WORKERS.try_acquire_many(2).unwrap();
+        let gate = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    gate.wait();
+                    assert_eq!(tok.encode_prompt(&prompt, 8), expected);
+                });
+            }
+        });
+        assert_eq!(SPAN_WORKERS.available_permits(), 0);
+        drop(last);
+        drop(held);
+        assert_eq!(SPAN_WORKERS.available_permits(), MAX_SPAN_WORKERS);
+        assert_eq!(tok.encode_prompt(&prompt, 8), expected);
+    }
+
+    #[test]
+    fn span_cache_stops_growing_without_changing_ids() {
+        let tok = prompt_tokenizer();
+        let mut cache = Cache { limit: SPAN_CACHE_MAX, ..Cache::default() };
+        let mut actual = Vec::new();
+        let mut reference = Vec::new();
+        for index in 0..=SPAN_CACHE_MAX {
+            let piece = format!("ab{index}");
+            tok.bpe_piece(piece.as_bytes(), &mut cache, &mut actual);
+            tok.bpe_small(piece.as_bytes(), &mut reference);
+        }
+        assert_eq!(cache.map.len(), SPAN_CACHE_MAX);
+        assert_eq!(actual, reference);
     }
 }
 
