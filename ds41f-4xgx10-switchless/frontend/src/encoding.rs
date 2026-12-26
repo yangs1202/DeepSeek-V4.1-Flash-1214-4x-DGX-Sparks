@@ -866,13 +866,13 @@ pub fn find_last_user_index(messages: &[Value], enc: Encoding) -> Result<Option<
 fn render_message(
     index: usize,
     messages: &[Value],
+    last_user: Option<usize>,
     mode: ThinkingMode,
     drop_thinking: bool,
     effort: Option<&Value>,
     enc: Encoding,
 ) -> Result<PromptBuf, EncodeError> {
     let msg = &messages[index];
-    let last_user = find_last_user_index(messages, enc)?;
     let r = role(msg);
     let content = get(msg, "content");
     let tools = if truthy(get(msg, "tools")) { Some(tools_from_openai_format(get(msg, "tools").unwrap(), enc)?) } else { None };
@@ -1096,12 +1096,14 @@ fn encode_messages_text(messages: &[Value], o: &EncodeOptions, context: &[Value]
     } else {
         (messages.len() as isize, context.len() as isize)
     };
+    // Use the final indices after dropping messages. An empty render must not validate the context.
+    let last_user = if num_to_render > 0 { find_last_user_index(&full, enc)? } else { None };
     for idx in 0..num_to_render.max(0) {
         let i = idx + context_len;
         if i < 0 || i as usize >= full.len() {
             return Err(err("IndexError: message index out of range"));
         }
-        prompt.push_buf(&render_message(i as usize, &full, o.thinking_mode, effective_drop, o.reasoning_effort, enc)?);
+        prompt.push_buf(&render_message(i as usize, &full, last_user, o.thinking_mode, effective_drop, o.reasoning_effort, enc)?);
     }
     Ok(EncodedPrompt {
         text: prompt.text,
@@ -2472,6 +2474,33 @@ impl StreamParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_user_after_dropping_messages() {
+        let msgs = [
+            json!({"role":"unknown"}),
+            json!({"role":"user","content":"q"}),
+            json!({"role":"assistant","reasoning_content":"first","content":"a"}),
+            json!({"role":"tool","content":"r"}),
+            json!({"role":"assistant","reasoning_content":"second","content":"b"}),
+            json!({"role":"tool","content":"s"}),
+        ];
+        let mut o = EncodeOptions::new(ThinkingMode::Thinking);
+        o.encoding = Encoding::V41_1214;
+        // The unknown role before the user is removed by drop_thinking_messages.
+        assert_eq!(encode_messages_prompt(&msgs, &o).unwrap(), encode_messages_prompt(&msgs[1..], &o).unwrap());
+    }
+
+    #[test]
+    fn empty_render_skips_last_user_lookup() {
+        let context = [json!({"role":"user","content_blocks":[null]})];
+        let mut o = EncodeOptions::new(ThinkingMode::Chat);
+        o.encoding = Encoding::V41_1214;
+        o.context = Some(&context);
+        let (prompt, _) = encode_messages_prompt(&[], &o).unwrap();
+        assert!(prompt.text.is_empty());
+        assert_eq!(prompt.special_spans, Some(vec![]));
+    }
 
     /// A tool loop with no tools declared: 1017 keeps the turn's reasoning across the tool result,
     /// V4.1 drops it (the byte-exact check is enccheck against each encoding.py).
