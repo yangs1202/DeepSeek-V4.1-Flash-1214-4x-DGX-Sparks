@@ -130,7 +130,10 @@ class CopyIndex {
       if (std::memcmp(c + e - kGram + 1, g, kGram * 4) != 0) continue;
       int l = kGram;
       while (l < tn && l < kBack && e - l >= 0 && c[e - l] == tail[tn - 1 - l] && c[e - l] >= 0) ++l;
-      if (l > *len || (l == *len && near >= 0 && e + 1 >= near)) *len = l, best = e + 1;
+      if (l > *len || (l == *len && near >= 0 && e + 1 >= near)) {
+        *len = l, best = e + 1;
+        if (l == std::min(tn, kBack) && (near < 0 || prev_[e] + 1 < near)) break;
+      }
     }
     return best;
   }
