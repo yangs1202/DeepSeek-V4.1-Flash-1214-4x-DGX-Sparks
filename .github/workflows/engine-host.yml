@@ -1,0 +1,34 @@
+name: Engine host tests
+
+on:
+  pull_request:
+    paths:
+      - 'ds41f-4xgx10-switchless/engine/**'
+      - '.github/workflows/engine-host.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  spec-batch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install CUDA headers for the host compiler
+        run: |
+          python3 -m pip install --target "$RUNNER_TEMP/cuda" --no-deps --only-binary=:all: --require-hashes -r /dev/stdin <<'EOF'
+          nvidia-cuda-runtime==13.0.88 --hash=sha256:422a38f7c739ecbdd3a4b6ec7ed0a1d74db43d8e9bc26685f3d845638922b178
+          nvidia-cuda-crt==13.0.88 --hash=sha256:2c8043c7c9e02492716426e9919fc78d2c5b3b2a7a768a88e952676b08aa55a4
+          nvidia-cuda-cccl==13.0.85 --hash=sha256:e0da7ad981f3a8aff08241b5bfc1af868742a63e2762f53a5171c492ef242649
+          EOF
+      - name: Check prefill and batch layouts on CPU
+        working-directory: ds41f-4xgx10-switchless/engine
+        run: |
+          for ranks in 4 8; do
+            g++ -std=c++20 -O2 -DDSGB10_RANKS="$ranks" -I. -isystem "$RUNNER_TEMP/cuda/nvidia/cu13/include" \
+              -x c++ model/tests/spec_batch_test.cu -o "$RUNNER_TEMP/spec_batch_test"
+            "$RUNNER_TEMP/spec_batch_test"
+          done

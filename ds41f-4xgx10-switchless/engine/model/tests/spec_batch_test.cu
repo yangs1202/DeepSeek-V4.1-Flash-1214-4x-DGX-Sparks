@@ -90,6 +90,13 @@ void check_copy() {
 // A layer resumed after its index source must read only the rows that source restored.
 void check_index_rows() {
   using detail::IndexRows;
+  // With scratch reuse only the latest top-k survives. Without it the last slot stages the gather.
+  int live = -1;
+  for (int L = 2; L < 20; ++L) {
+    if (idx_src(L)) live = L;
+    check(index_source(L) == live && live >= 2, "index: encoder consumes the live top-k", L);
+    check(idx_slot(live) >= 0 && idx_slot(live) < kIdxSlots - 1, "index: encoder slot outside gather staging", L);
+  }
   for (int M : {1, 65, 511, 512, 513, 543, 4096, 4097, 9502, 16384}) {
     const int Q = detail::q_rows(M);
     for (int rank = 0; rank < kRanks; ++rank) {
