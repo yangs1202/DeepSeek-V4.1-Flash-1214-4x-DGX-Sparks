@@ -583,6 +583,12 @@ are thinned with the rest. So:
 - as E grows, each position's spacing only coarsens, by powers of two, so a dropped snapshot is never
   wanted again.
 
+Optional experiment: set `DSGB10_SNAP_ANCHOR=N` on rank 0 to exempt the window at `N × --snap-every`
+from thinning. Unset or zero preserves the default. Choose a positive integer from observed shared
+prefix lengths, and pass the same `--snap-anchor N` to `snap_test.py`. This can cost one extra block
+per session (2.8125 MiB per rank with DSpark) and displace other cached state in a full store.
+It does not recreate a missing window or bypass restart checks.
+
 `--snap-all` keeps every one. [Long contexts](#long-contexts) has the sizes and the cost of forks far
 back.
 

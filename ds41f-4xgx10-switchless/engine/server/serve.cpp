@@ -61,9 +61,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <iterator>
@@ -505,11 +507,21 @@ constexpr int kNever = 1 << 30;       // Session::dec_lo of rings that are valid
 // `every` positions) while d < 8 * every; further back those at multiples of every * 2^k, k = 1, 2, ...
 // as d passes 8, 16, 32, ... times every. That is four per doubling of d: a restart d positions before
 // the end re-prefills at most d / 3 positions from the snapshot below it (at most a third of what the
-// client dropped), and a session holds O(log E) snapshots (28 at 250k positions, not 245). As E grows
-// the multiples coarsen, so a snapshot dropped once is never wanted again.
+// client dropped), and a session holds O(log E) snapshots. As E grows the multiples coarsen, so a
+// snapshot dropped once is never wanted again.
 bool keep_snap(int s, int E, int every) {
   const int64_t d = (int64_t)E - s, dense = 8ll * every;
   if (d < dense) return true;
+  // Optional extra window at a fixed multiple of --snap-every. A missing or invalid value disables it.
+  static const int anchor = [] {
+    const char* v = std::getenv("DSGB10_SNAP_ANCHOR");
+    if (!v) return 0;
+    const char* end = v + std::strlen(v);
+    int x = 0;
+    const auto result = std::from_chars(v, end, x);
+    return result.ec == std::errc{} && result.ptr == end && x > 0 ? x : 0;
+  }();
+  if (anchor && s == int64_t(anchor) * every) return true;
   int64_t g = 2ll * every;
   for (int64_t lim = 2 * dense; d >= lim; lim *= 2) g *= 2;
   return s % g == 0;
