@@ -24,10 +24,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from serve_test import Engine, compare, load_npy_i32, same, show  # noqa: E402
 
 
-def keep_snap(s, E, every=1024):
+def keep_snap(s, E, every=1024, anchor=0):
     """serve.cpp's keep_snap."""
     d, dense = E - s, 8 * every
-    if d < dense or s == 10 * every:
+    if d < dense or (anchor > 0 and s == anchor * every):
         return True
     g, lim = 2 * every, 2 * dense
     while d >= lim:
@@ -35,10 +35,10 @@ def keep_snap(s, E, every=1024):
     return s % g == 0
 
 
-def bound(q, E, every=1024, thin=True):
+def bound(q, E, every=1024, thin=True, anchor=0):
     """The latest kept snapshot at or below q (the restart the planner should find; even positions)."""
     s = q // every * every
-    while s >= 128 and thin and not keep_snap(s, E, every):
+    while s >= 128 and thin and not keep_snap(s, E, every, anchor):
         s -= every
     return s if s >= 128 else 0
 
@@ -61,8 +61,10 @@ def correctness(e, T, a):
     off = n + 20000
     k = 2
     distances = [300, 2500, 7000, 9500, 15000, 21000, 33000, n - 3000]
-    if n >= 26 * 1024:  # the window at 10 * 1024 would otherwise be thinned
-        distances.extend([n - 10239, n - 10240])
+    # Also check that the former experimental boundary is thinned by default.
+    anchor_pos = (a.snap_anchor or 10) * 1024
+    if 0 < anchor_pos <= n - 1024:
+        distances.extend([n - anchor_pos + 1, n - anchor_pos])
     for d in distances:
         if d >= n - 200:
             continue
@@ -72,7 +74,7 @@ def correctness(e, T, a):
         f = e.run(S + k, p, max_new=16, n_top=2, base=S + 1)
         show('fork %d back (at %d)' % (d, q), f)
         pq = lcp(T[:n], p)  # the common prefix (a new token may happen to match)
-        want = [bound(pq, x, thin=not a.snap_all) for x in (E - 1, E)]
+        want = [bound(pq, x, thin=not a.snap_all, anchor=a.snap_anchor) for x in (E - 1, E)]
         ok_q = f['cached'] in want
         print('  restart at %d (expected %s): %d positions re-prefilled before the fork point; %s' % (
             f['cached'], want[-1], q - f['cached'], 'ok' if ok_q else 'NOT WHERE EXPECTED'))
@@ -144,6 +146,7 @@ def main():
     ap.add_argument('--n', type=int, default=40000)
     ap.add_argument('--ced', action='store_true', help='the server runs CED (its default); else --exact')
     ap.add_argument('--snap-all', action='store_true', help='the server keeps every snapshot (--snap-all)')
+    ap.add_argument('--snap-anchor', type=int, default=0, help='match DSGB10_SNAP_ANCHOR on the server')
     ap.add_argument('--far', default='', help='sessions of these lengths, forks far back: timing only')
     a = ap.parse_args()
     T = load_npy_i32(a.tokens)
