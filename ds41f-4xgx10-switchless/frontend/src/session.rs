@@ -99,6 +99,26 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     i
 }
 
+fn common_id_prefix(a: &[u32], b: &[u32]) -> usize {
+    let n = a.len().min(b.len());
+    // Avoid loading whole blocks for prompts that only share the opening tokens.
+    let mut i = 0;
+    while i < n.min(32) {
+        if a[i] != b[i] {
+            return i;
+        }
+        i += 1;
+    }
+    // Skip equal 64-byte blocks, then find the exact mismatch or shorter end.
+    while i + 16 <= n && a[i..i + 16] == b[i..i + 16] {
+        i += 16;
+    }
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -519,7 +539,7 @@ impl SessionTable {
         self.clock += 1;
         let mut top: Option<(u64, usize, usize, bool, u64)> = None;
         for (&id, s) in &self.sessions {
-            let common = s.ids.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+            let common = common_id_prefix(&s.ids, &ids);
             if common == 0 {
                 continue;
             }
@@ -677,6 +697,46 @@ mod tests {
     use super::*;
 
     const TOKENIZER: &str = "/data/models/DeepSeek-V4.1-Flash-UNCENSORED-FP8/tokenizer.json";
+
+    #[test]
+    fn id_prefix_stops_at_the_first_difference_or_shorter_end() {
+        let a: Vec<u32> = (0..101).collect();
+        for i in 0..=a.len() {
+            assert_eq!(common_id_prefix(&a, &a[..i]), i);
+            assert_eq!(common_id_prefix(&a[..i], &a), i);
+            if i < a.len() {
+                let mut b = a.clone();
+                b[i] ^= 1 << 16;
+                assert_eq!(common_id_prefix(&a, &b), i);
+            }
+        }
+    }
+
+    #[test]
+    fn plan_ids_breaks_ties_by_in_place_then_recency_then_id() {
+        let mut t = SessionTable::new(8, 1000);
+        t.next_id = 100;
+        t.clock = 9;
+        let ids: Vec<u32> = (0..100).collect();
+        for (id, common, busy, last_used) in [(1, 84, false, 9), (2, 85, false, 2), (3, 85, false, 2), (4, 85, false, 1), (5, 85, true, 8)] {
+            let mut held = ids.clone();
+            held[common] += 1;
+            t.sessions.insert(id, Session {
+                text: "x".repeat(100), ids: held, ends: (1..=100).collect(), spans: Vec::new(),
+                prompt_len: 100, busy, last_used, t_used: 0,
+            });
+        }
+        let (p, _) = t.plan_ids(ids.clone());
+        assert_eq!((p.session_id, p.base_session_id, p.matched, p.reused), (3, 0, 3, 85));
+        assert_eq!(p.ids, ids);
+        // A longer match wins even when the parent is busy and must be forked.
+        let parent = t.sessions.get_mut(&5).unwrap();
+        parent.ids[85] = ids[85];
+        parent.ids[86] += 1;
+        let (p, _) = t.plan_ids(ids.clone());
+        assert_eq!((p.session_id, p.base_session_id, p.matched, p.reused), (100, 5, 5, 86));
+        assert_eq!((p.common, p.shared, p.ids), (86, 86, ids));
+    }
 
     #[test]
     fn evict_protects_fork_base_at_capacity() {
