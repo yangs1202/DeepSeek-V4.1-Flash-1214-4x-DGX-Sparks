@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "common/check.h"
+#include "engram/compact.h"
 #include "engram/engram.h"
 
 using namespace engram;
@@ -51,11 +52,48 @@ static void check_split(const HashMap& m) {
   std::printf("shard boundaries and gather offsets: %d ranks ok\n", kWorld);
 }
 
+// Reconstruct the gathered record ids in rank order and check every expanded offset.
+static void check_compact(const HashMap& m) {
+  constexpr int first = 7, n = 2048;
+  std::vector<int32_t> tokens(first + n);
+  for (int i = 0; i < first + n; ++i) tokens[i] = i % 23 == 0 ? -1 : i % 11;
+  std::vector<int> rows;
+  const int u = compact_ngrams(tokens.data() + first, n, rows);
+  if (u >= n) die("expected repeated Engram windows");
+  std::vector<uint32_t> ref(n * kLayers * kCols), ids(u * kLayers * kCols), off(n * kCols);
+  hash_positions(m, tokens.data(), nullptr, first, n, ref.data());
+  hash_compact(m, tokens.data(), first, n, rows, ids.data());
+  const Split split = Split::of(m);
+  for (int l = 0; l < kLayers; ++l) {
+    CellMap cells;
+    cells.build(split, l, ids.data(), u);
+    cells.offsets(off.data());
+    expand_offsets(off.data(), rows);
+    const size_t seg = cells.seg_bytes();
+    std::vector<uint32_t> packed[kWorld];
+    for (int i = 0; i < u; ++i)
+      for (int c = 0; c < kCols; ++c) {
+        const uint32_t id = ids[(i * kLayers + l) * kCols + c];
+        packed[split.owner(l, id)].push_back(id);
+      }
+    for (int i = 0; i < n; ++i)
+      for (int c = 0; c < kCols; ++c) {
+        const size_t x = off[i * kCols + c], r = x / seg, j = (x % seg) / kRowBytes;
+        const uint32_t want = ref[(i * kLayers + l) * kCols + c];
+        if (r >= kWorld || (x % seg) % kRowBytes || j >= packed[r].size() || packed[r][j] != want ||
+            ids[(rows[i] * kLayers + l) * kCols + c] != want)
+          die("compacted Engram mismatch at layer %d position %d column %d", l, i, c);
+      }
+  }
+  std::printf("compacted Engram ids and offsets: %d positions -> %d rows ok\n", n, u);
+}
+
 int main(int argc, char** argv) {
   if (argc != 3) die("usage: %s <engram_hashmap.bin> <hash_cases.bin>", argv[0]);
   const HashMap m = HashMap::load(argv[1]);
   check_boundary(m);
   check_split(m);
+  check_compact(m);
   std::printf("hash map: %lld tokens -> %lld compressed ids, pad %lld, layers %lld,%lld; primes and offsets check\n",
               (long long)m.n_tokens, (long long)m.vocab, (long long)m.pad, (long long)m.layer_ids[0],
               (long long)m.layer_ids[1]);

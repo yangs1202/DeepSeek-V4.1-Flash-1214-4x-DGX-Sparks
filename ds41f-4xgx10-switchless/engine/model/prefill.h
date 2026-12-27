@@ -152,6 +152,7 @@ struct Prefill {
   int e_last = 1;  // the set of the chunk enqueued last: the next chunk's lookups go to the other
   int e_ag_prepped = -1;  // layer whose Engram allgather was already launched asynchronously on p.cs
   std::vector<uint32_t> ids[2];
+  std::vector<int> lookup_rows[2];  // position -> compact Engram row, empty for identity
   // Interruptible prefill slice continuation state (v8 Bet 1; zero extra VRAM)
   bool sl_active = false;
   bool sl_ced = false;

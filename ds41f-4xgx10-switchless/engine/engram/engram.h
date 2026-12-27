@@ -128,6 +128,8 @@ struct Request {
   uint8_t* out = nullptr;
   std::atomic<uint64_t>* done = nullptr;
   uint64_t seq = 0;
+  bool compacted_prefill = false;
+  bool decode_priority() const { return n_pos <= 64 && !compacted_prefill; }
 };
 
 struct StoreStats {

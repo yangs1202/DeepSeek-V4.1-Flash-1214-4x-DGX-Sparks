@@ -25,6 +25,7 @@
 // last 128 positions' layer-20 input (ced_keep). The chunk that samples then replays layers 20-39 over
 // [P - 128, P) as a chunk of 128 rows whose window starts at P - 128 (ced_replay), and the head reads it.
 #include "model/prefill.h"
+#include "engram/compact.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -465,17 +466,22 @@ void Model::Impl::prefill_engram(int a, int M, int set) {
     while (__atomic_load_n(&p.e_done[i], __ATOMIC_ACQUIRE) < p.e_wait[i]) {
     }
   if ((int)hist.size() < a + M) die("prefill: Engram lookups for [%d, %d) with %zu tokens", a, a + M, hist.size());
-  p.ids[set].resize((size_t)M * 2 * kEngramCols);
-  engram::hash_positions(*emap, hist.data(), nullptr, a, M, p.ids[set].data());
+  auto& rows = p.lookup_rows[set];
+  rows.clear();
+  const int count = pf_engram_compact() ? engram::compact_ngrams(hist.data() + a, M, rows) : M;
+  p.ids[set].resize((size_t)count * 2 * kEngramCols);
+  engram::hash_compact(*emap, hist.data(), a, M, rows, p.ids[set].data());
   for (int e = 0; e < 2; ++e) {
     engram::CellMap cm;
-    cm.build(store->split(), e, p.ids[set].data(), M);
+    cm.build(store->split(), e, p.ids[set].data(), count);
     cm.offsets(p.e_off[set][e]);
+    engram::expand_offsets(p.e_off[set][e], rows);
     p.e_seg[set][e] = cm.seg_bytes();
     engram::Request rq;
     rq.layer = e;
     rq.ids = p.ids[set].data();
-    rq.n_pos = M;
+    rq.n_pos = count;
+    rq.compacted_prefill = count < M;
     rq.out = p.e_send[set][e];
     rq.done = reinterpret_cast<std::atomic<uint64_t>*>(&p.e_done[2 * set + e]);
     rq.seq = p.e_wait[2 * set + e] = ++e_seq;
@@ -495,6 +501,7 @@ void Model::Impl::prefill_engram_pair(int u0, int M0, int u1, int M1, int set) {
   if ((int)h0.size() < M0 || (int)h1.size() < M1)
     die("prefill_pair: Engram history too short (%zu<%d or %zu<%d)", h0.size(), M0, h1.size(), M1);
   const int M = M0 + M1;
+  p.lookup_rows[set].clear();
   p.ids[set].resize((size_t)M * 2 * kEngramCols);
   engram::hash_positions(*emap, h0.data(), nullptr, 0, M0, p.ids[set].data());
   engram::hash_positions(*emap, h1.data(), nullptr, 0, M1, p.ids[set].data() + (size_t)M0 * 2 * kEngramCols);
@@ -549,7 +556,9 @@ void Model::Impl::engram_apply_p(int L, int M, int set, int next_set_ag) {
     const uint32_t mask = tab_sz - 1;
     const uint32_t* const all_ids = p.ids[set].data();
     auto row_ids = [&](int i) -> const uint32_t* {
-      return all_ids + ((size_t)(p.r0 + i) * 2 + e) * kEngramCols;
+      const auto& rows = p.lookup_rows[set];
+      const int pos = rows.empty() ? p.r0 + i : rows[p.r0 + i];
+      return all_ids + ((size_t)pos * 2 + e) * kEngramCols;
     };
     int nu = 0;
     for (int i = 0; i < n; ++i) {

@@ -23,6 +23,7 @@ upstream 대비 수정한 것:
 
 | 커밋 | 파일 | 내용 |
 |---|---|---|
+| `perf(engine): compact repeated Engram lookups before TP4 prefill gathers` | `ds41f-4xgx10-switchless/engine/engram/compact.h`, `model/prefill.cu`, `engram/store.cpp` | TP4에서 512토큰 이상인 단일 프리필 청크의 4토큰 묶음이 반복돼 조회 행이 15% 이상 줄어들면 Engram 조회를 공유한다. `DSGB10_PF_ENGRAM_COMPACT=1`로 활성화하며 기본값은 꺼짐이다. |
 | `perf(engine): budget mixed CED chunks and age waiting reads` | `ds41f-4xgx10-switchless/engine/server/serve.cpp`, `weave.h` | TP4에서 디코드 시간 예산으로 CED 청크 크기를 조절하고 오래 기다린 프리필에 우선권을 준다. 기본값은 꺼짐이다. [동작과 검증 방법](ds41f-4xgx10-switchless/docs/fair-weave.md) 참고. |
 | `feat(frontend): trace generation and scheduler timings with OpenTelemetry` | `ds41f-4xgx10-switchless/frontend/src/telemetry.rs`, `engine/server/serve.cpp`, [프로토콜](ds41f-4xgx10-switchless/docs/protocol.md) | OpenAI·Anthropic 생성 요청의 대기 시간과 디코드 통계를 선택적으로 수집한다. 기본값은 꺼짐이다. [OTel 운영 설정](ds41f-4xgx10-switchless/docs/tracing.md) 참고. |
 | `f114ab4` | `ds41f-4xgx10-switchless/frontend/src/encoding.rs`, `server.rs` | 모델이 tool call 한 건 안에서 같은 parameter 이름을 두 번 쓰면 호출 전체를 버리고 DSML 태그가 본문(content)으로 새던 문제. 호출은 유지하고 마지막 값을 쓴다. |

@@ -268,6 +268,11 @@ inline bool tp8_ar_wide_v18() {
   return on;
 }
 
+inline bool pf_engram_compact() {
+  static const bool on = kRanks == 4 && v18_knob("DSGB10_PF_ENGRAM_COMPACT", false);
+  return on;
+}
+
 // Packed into RankConfig::v18_flags (must agree identically across all ranks at startup).
 inline uint32_t v18_config_flags() {
   uint32_t f = 0;
@@ -286,6 +291,7 @@ inline uint32_t v18_config_flags() {
   // bit 12 reserved (0; HQ_EF cp.async L2::cache_hint rejected on sm_121a)
   if (tp8_pair_cost_v18()) f |= (1u << 13);
   if (tp8_ar_wide_v18()) f |= (1u << 14);
+  if (pf_engram_compact()) f |= (1u << 15);
   return f;
 }
 
