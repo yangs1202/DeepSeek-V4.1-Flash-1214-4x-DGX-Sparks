@@ -2041,8 +2041,8 @@ uint64_t Model::Impl::prefill_paired(int a, int M, const Sampling* sp, int handl
       if (b) snaps1.emplace_back(s, b);
     }
   }
-  const SwaGather swa0 = p.swa_boundary ? SwaGather::plan(a0, M0, Q0, sp0, pf_ab_ragged()) : SwaGather{};
-  const SwaGather swa1 = p.swa_boundary ? SwaGather::plan(a1, M1, Q1, sp1, pf_ab_ragged()) : SwaGather{};
+  const SwaGather swa0 = p.swa_boundary ? SwaGather::plan(a0, M0, Q0, sp0, pf_ab_ragged(), pf_swa_cover()) : SwaGather{};
+  const SwaGather swa1 = p.swa_boundary ? SwaGather::plan(a1, M1, Q1, sp1, pf_ab_ragged(), pf_swa_cover()) : SwaGather{};
 
   const int slot = sp ? (int)(n_steps % ops::kOutSlots) : -1;
   if (slot >= 0) CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
@@ -2248,7 +2248,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     }
     p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
     // Use the common command, never the rank-local subset with allocated buffers.
-    if (p.swa_boundary) p.swa = SwaGather::plan(a, M, p.rq, snap_pos, pf_ab_ragged());
+    if (p.swa_boundary) p.swa = SwaGather::plan(a, M, p.rq, snap_pos, pf_ab_ragged(), pf_swa_cover());
     if (!last_slice) {
       p.sl_active = true;
       p.sl_ced = ced;

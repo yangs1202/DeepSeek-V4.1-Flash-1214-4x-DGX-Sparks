@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'ds41f-4xgx10-switchless/engine/server/serve.cpp'
+      - 'ds41f-4xgx10-switchless/engine/server/snap.h'
+      - 'ds41f-4xgx10-switchless/engine/server/tests/fork_anchor_test.cpp'
       - 'ds41f-4xgx10-switchless/engine/common/frontend_protocol.h'
       - 'ds41f-4xgx10-switchless/engine/server/tests/lcp_host_test.py'
       - '.github/workflows/session-prefix.yml'
@@ -21,3 +23,8 @@ jobs:
           persist-credentials: false
       - name: Check session prefix matching and image boundaries
         run: python3 ds41f-4xgx10-switchless/engine/server/tests/lcp_host_test.py
+      - name: Check fork snapshot retention and command capacity
+        working-directory: ds41f-4xgx10-switchless/engine
+        run: |
+          g++ -std=c++20 -O2 -I. server/tests/fork_anchor_test.cpp -o "$RUNNER_TEMP/fork_anchor_test"
+          "$RUNNER_TEMP/fork_anchor_test"
