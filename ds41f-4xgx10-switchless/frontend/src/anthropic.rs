@@ -675,6 +675,7 @@ pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInf
     if let Err(e) = check_auth(&app, &headers) {
         return fail(e);
     }
+    let trace = crate::telemetry::begin(&headers, "/v1/messages", received_at);
     let body = match crate::server::read_body(&app, body).await {
         Ok(b) => b,
         Err(e) => return fail(e),
@@ -703,12 +704,13 @@ pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInf
     let mut out = Out::new(&id, model);
     if a.p.stream {
         let wire = AnthropicWire(out, app.clone(), peer);
-        return stream(app, a.p, a.req, a.pass, a.received_at, wire);
+        return stream(app, a.p, a.req, a.pass, a.received_at, wire, trace);
     }
     let mut gen = match start(&app, &a.p, a.pass.expect("a request that is not a stream has passed the gate"), a.received_at).await {
         Ok(g) => g,
         Err(e) => return fail(e),
     };
+    gen.telemetry = trace;
     dump(&app, &a.req, &a.p, &gen);
     let (deltas, end) = match collect(&mut gen).await {
         Ok(x) => x,

@@ -139,6 +139,7 @@ async fn generate(s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSender
         prefill_us: 0,
         decode_us: 0,
         error: String::new(),
+        stats: None,
     };
     if s.prompt.is_empty() || s.prompt.len() >= cfg.max_context as usize || s.max_new_tokens == 0 || s.session_id == 0 {
         done.error = format!("bad request: {} prompt tokens, max_new_tokens {}, session {}", s.prompt.len(), s.max_new_tokens, s.session_id);

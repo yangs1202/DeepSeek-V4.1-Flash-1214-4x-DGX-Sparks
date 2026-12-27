@@ -903,6 +903,7 @@ impl Usage {
 
 /// One request in flight on the engine: decodes, stops, guards and parses its token stream.
 pub(crate) struct Gen {
+    pub(crate) telemetry: crate::telemetry::Trace,
     app: Arc<App>,
     /// counts the request in flight at the gate until it ends (or its client goes away)
     _pass: Pass,
@@ -950,10 +951,13 @@ impl Gen {
         loop {
             let ev = match self.rx.recv().await {
                 Some(ev) => ev,
-                None => return Some(Err("engine stream ended".into())),
+                None => {
+                    if let Some(t) = &mut self.telemetry { t.end("error"); }
+                    return Some(Err("engine stream ended".into()));
+                }
             };
             match ev {
-                EngineEvent::Tokens(t) => {
+                EngineEvent::Tokens(t, received) => {
                     self.trace_frame += 1;
                     let out_before = out.len();
                     let in_tok_cnt = t.ids.len();
@@ -963,6 +967,7 @@ impl Gen {
                     let arr_now = Instant::now();
                     if !t.ids.is_empty() {
                         self.first_token.get_or_insert(arr_now);
+                        if let Some(trace) = &mut self.telemetry { trace.frame(received); }
                     }
                     if let Some(c) = &mut self.context {
                         c.grow(t.ids.len());
@@ -1070,6 +1075,7 @@ impl Gen {
                     // the engine is done with it: its tokens leave the in-flight context now
                     self.context.take();
                     if d.reason == DoneReason::Error {
+                        if let Some(t) = &mut self.telemetry { t.end("error"); }
                         self.app.sessions.lock().unwrap().abandon(self.session_id);
                         self.app.engine.release(self.session_id);
                         return Some(Err(if d.error.is_empty() { "engine error".into() } else { d.error }));
@@ -1080,6 +1086,7 @@ impl Gen {
                     let out_before_finish = out.len();
                     self.parser.finish(out);
                     if self.loop_aborted && self.parser.had_incomplete_tool_call() {
+                        if let Some(t) = &mut self.telemetry { t.end("error"); }
                         out.truncate(out_before_finish);
                         self.app.sessions.lock().unwrap().abandon(self.session_id);
                         self.app.engine.release(self.session_id);
@@ -1108,6 +1115,9 @@ impl Gen {
                         _ => 0,
                     };
                     let usage = Usage { prompt: self.prompt_ids.len(), cached: d.cached_tokens, completion: self.kept, reasoning };
+                    if let Some(t) = &mut self.telemetry {
+                        t.finish(&d, self.t0, self.first_token, self.kept, self.stopped.is_some());
+                    }
                     self.finish_session();
                     let total = self.t0.elapsed().as_secs_f64();
                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
@@ -1223,6 +1233,7 @@ impl Gen {
 impl Drop for Gen {
     fn drop(&mut self) {
         if !self.done {
+            if let Some(t) = &mut self.telemetry { t.end("cancelled"); }
             // The client went away mid-request. A cancelled session keeps what it processed, of
             // which what we received is a prefix: still good for the conversation's next turn.
             self.app.engine.cancel(self.req_id);
@@ -1361,6 +1372,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
     // where it starts (counts only); rank 0's "serve: req N restart:" line says what the engine found
     eprintln!("req {req_id} plan: {}", plan.describe(p.prompt.len()));
     Ok(Gen {
+        telemetry: None,
         app: app.clone(),
         _pass: pass,
         req_id,
@@ -1495,6 +1507,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         plan.describe(p.prompt.len())
     );
     Ok(Gen {
+        telemetry: None,
         app: app.clone(),
         _pass: pass,
         req_id,
@@ -1600,6 +1613,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body:
     if let Err(e) = check_auth(&app, &headers) {
         return e.response();
     }
+    let trace = crate::telemetry::begin(&headers, "/v1/chat/completions", received_at);
     let body = match read_body(&app, body).await {
         Ok(b) => b,
         Err(e) => return e.response(),
@@ -1617,12 +1631,13 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body:
     };
     if p.stream {
         let wire = OpenAiWire { id: format!("chatcmpl-{}", app.random_hex(24)), created: now_secs(), include_usage: p.include_usage, app: app.clone() };
-        return stream(app, p, req, pass, received_at, wire);
+        return stream(app, p, req, pass, received_at, wire, trace);
     }
     let mut gen = match start(&app, &p, pass.expect("a request that is not a stream has passed the gate"), received_at).await {
         Ok(g) => g,
         Err(e) => return e.response(),
     };
+    gen.telemetry = trace;
     dump(&app, &req, &p, &gen);
     let id = format!("chatcmpl-{}", app.random_hex(24));
     let created = now_secs();
@@ -1763,7 +1778,8 @@ fn sse_pace_ms(interval_ms: f64, cap_ms: f64) -> f64 {
 /// at once with a comment saying why, and a refusal (the hold limit, a shutdown) is its error event.
 /// Any stream gets the wire's keep-alive after KEEP_ALIVE without an event (waiting at the gate, or
 /// for a long prefill).
-pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>, received_at: Instant, mut wire: W) -> Response {
+pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>, received_at: Instant,
+                              mut wire: W, mut trace: crate::telemetry::Trace) -> Response {
     let keep_alive = wire.keep_alive();
     let (tx, rx) = mpsc::channel::<Event>(256);
     tokio::spawn(async move {
@@ -1773,6 +1789,7 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                 let why = if app.gate.held() { "the ring is lent to a development job" } else { "the engine is not connected" };
                 let note = format!("waiting for the engine ({why}), up to {} s", app.gate.hold_limit().as_secs());
                 if tx.send(Event::default().comment(note)).await.is_err() {
+                    if let Some(t) = &mut trace { t.end("cancelled"); }
                     return;
                 }
                 tokio::select! {
@@ -1783,7 +1800,10 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                             return;
                         }
                     },
-                    _ = tx.closed() => return, // the client went away: counted out at the gate
+                    _ = tx.closed() => {
+                        if let Some(t) = &mut trace { t.end("cancelled"); }
+                        return;
+                    }
                 }
             }
         };
@@ -1791,7 +1811,10 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
         // running there or a synchronous engine submit. After submit, Gen owns cancellation.
         let mut gen = tokio::select! {
             biased;
-            _ = tx.closed() => return,
+            _ = tx.closed() => {
+                if let Some(t) = &mut trace { t.end("cancelled"); }
+                return;
+            }
             r = start(&app, &p, pass, received_at) => match r {
                 Ok(g) => g,
                 Err(e) => {
@@ -1800,6 +1823,7 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                 }
             },
         };
+        gen.telemetry = trace;
         dump(&app, &req, &p, &gen);
         if !send_all(&tx, wire.start(gen.prompt_ids.len())).await {
             return;
