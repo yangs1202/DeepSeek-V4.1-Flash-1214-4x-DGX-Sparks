@@ -50,6 +50,17 @@ class StepLogs(unittest.TestCase):
         self.assertIsNone(editbench.agg([dict(old, vsteps=5)])["hist"])
         self.assertIn("GPU ms/step 10.000 over 4 timed steps", self.stepms())
 
+    def test_partial_step_at_cancel(self):
+        # Only one decode token reached the client, but the engine sampled five.
+        partial = sample(2, "snapshot", wall="10.0").replace(
+            "8 tokens in 10.0 ms (350.0 tok/s), length", "2 tokens in 10.0 ms (500.0 tok/s), cancelled")
+        self.log.write_text(sample(1, "live") + partial)
+        out = self.stepms()
+        self.assertIn("400.00 tok/s decode", out)
+        self.assertIn("tok/step 1.500", out)
+        self.assertIn("500.00 tok/s decode", self.stepms("1"))
+        self.assertAlmostEqual(editbench.agg(list(editbench.parse_log(self.log).values()))["decode_tps"], 400)
+
     def test_missing(self):
         self.log.write_text(sample(1, "end", gpu="", wall="0.0"))
         out = self.stepms()
