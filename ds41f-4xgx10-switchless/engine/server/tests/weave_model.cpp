@@ -387,6 +387,9 @@ static bool tail_slices() {
 static bool fair_batch_slices() {
   using namespace srv::weave;
   constexpr uint64_t mask = (1ull << 1) | (1ull << 14);
+  if (fair_batch_rows(0, 0, 2, 2, false) != 1 || fair_batch_rows(12, 4, 5, 5, false) != 16 ||
+      fair_batch_rows(13, 4, 5, 5, false) || fair_batch_rows(0, 4, 4, 5, false) ||
+      fair_batch_rows(0, 4, 5, 4, false) || fair_batch_rows(0, 1, 5, 5, true)) return false;
   // 2 ms age + 44 ms decode + 4 ms margin + 1.25 * 32 ms = 90 ms.
   auto plan = [&](int bs, int drafts, uint32_t step, uint32_t tail, uint32_t pair, bool aged = true) {
     return fair_batch_slice_end(6, 2688, 20, mask, bs, drafts, 90000, 2000, step, tail, pair, aged);

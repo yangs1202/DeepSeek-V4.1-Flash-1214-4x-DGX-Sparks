@@ -1849,7 +1849,8 @@ class Server {
     if (bs > 2) {
       static const bool on = std::getenv("DSGB10_PF_FAIR_BATCH") &&
                              std::strcmp(std::getenv("DSGB10_PF_FAIR_BATCH"), "1") == 0;
-      if (!on || !aged || !fair_weave() || !o_.spec ||
+      if (!on || !aged || !fair_weave() || !o_.spec || owner_.rows <= 2048 || owner_.rows > 2816 ||
+          owner_.next_layer > 17 || normal != owner_.next_layer + 1 ||
           bs > m_.spec_batch_entries() || bs > m_.spec_batch_rows() / 2) return normal;
       // Reserve the whole first step before decode_batch clips continuations.
       // A flight that cannot run in place changes the batch and invalidates its EMA.
@@ -1862,12 +1863,14 @@ class Server {
         const int slot = it->second.slot;
         if (slot < 0 || (size_t)slot >= slot_.size() || slot_[slot] != f.rq.h.session_id ||
             !fits(slot, need_clamped(f.rq))) return normal;
-        const int next = std::max(1, f.next_rows);
-        if (next > 16 - rows) return normal;
-        rows += next;
+        const int pos = (int)(f.rq.prompt.size() + f.out.size()) - 1;
+        const int left = (int)f.rq.h.max_new_tokens - (int)f.out.size();
+        rows = weave::fair_batch_rows(rows, f.next_rows, left, m_.slot_ctx(slot) - pos, Io::cancelled(f.rq));
+        if (!rows) return normal;
       }
       const uint32_t budget = pf_target_us() > pf_guard_us() ? pf_target_us() - pf_guard_us() : 0;
-      const double age = 1e6 * (now - oldest);
+      // Include time spent checking cancellation under the connection lock.
+      const double age = 1e6 * (now_s() - oldest);
       const double step = std::ceil(1e3 * weave_step_ms_first_[bs]);
       if (!(step > 0 && step <= budget && age >= 0 && age < budget)) return normal;
       const uint32_t tail = model::batch_tail_us(bs, model::ops::spec_body(rows) + 1);

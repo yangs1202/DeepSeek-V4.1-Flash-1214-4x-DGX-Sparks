@@ -61,6 +61,13 @@ constexpr int tail_slice_end(int begin, int rows, int end_layer, uint64_t no_yie
   return second == first + 1 ? second : first;
 }
 
+// A length/context stop can require another KV step even on a one-step turn.
+constexpr int fair_batch_rows(int total, int next_rows, int left, int room, bool cancelled) {
+  const int next = std::max(1, next_rows);
+  if (cancelled || next >= std::min(left, room) || next > 16 - total) return 0;
+  return total + next;
+}
+
 // For an aged CED read with three or four live decoders, leave the final
 // layer separate. Charge 4 ms plus 125% of the slowest measured pair.
 constexpr int fair_batch_slice_end(int begin, int rows, int end_layer, uint64_t no_yield_mask,
