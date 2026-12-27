@@ -957,7 +957,7 @@ impl Gen {
                 }
             };
             match ev {
-                EngineEvent::Tokens(t) => {
+                EngineEvent::Tokens(t, received) => {
                     self.trace_frame += 1;
                     let out_before = out.len();
                     let in_tok_cnt = t.ids.len();
@@ -967,7 +967,7 @@ impl Gen {
                     let arr_now = Instant::now();
                     if !t.ids.is_empty() {
                         self.first_token.get_or_insert(arr_now);
-                        if let Some(trace) = &mut self.telemetry { trace.frame(arr_now); }
+                        if let Some(trace) = &mut self.telemetry { trace.frame(received); }
                     }
                     if let Some(c) = &mut self.context {
                         c.grow(t.ids.len());
@@ -1116,7 +1116,7 @@ impl Gen {
                     };
                     let usage = Usage { prompt: self.prompt_ids.len(), cached: d.cached_tokens, completion: self.kept, reasoning };
                     if let Some(t) = &mut self.telemetry {
-                        t.finish(&d, self.t0, self.first_token, self.kept);
+                        t.finish(&d, self.t0, self.first_token, self.kept, self.stopped.is_some());
                     }
                     self.finish_session();
                     let total = self.t0.elapsed().as_secs_f64();
@@ -1779,7 +1779,7 @@ fn sse_pace_ms(interval_ms: f64, cap_ms: f64) -> f64 {
 /// Any stream gets the wire's keep-alive after KEEP_ALIVE without an event (waiting at the gate, or
 /// for a long prefill).
 pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>, received_at: Instant,
-                              mut wire: W, trace: crate::telemetry::Trace) -> Response {
+                              mut wire: W, mut trace: crate::telemetry::Trace) -> Response {
     let keep_alive = wire.keep_alive();
     let (tx, rx) = mpsc::channel::<Event>(256);
     tokio::spawn(async move {
@@ -1789,6 +1789,7 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                 let why = if app.gate.held() { "the ring is lent to a development job" } else { "the engine is not connected" };
                 let note = format!("waiting for the engine ({why}), up to {} s", app.gate.hold_limit().as_secs());
                 if tx.send(Event::default().comment(note)).await.is_err() {
+                    if let Some(t) = &mut trace { t.end("cancelled"); }
                     return;
                 }
                 tokio::select! {
@@ -1799,7 +1800,10 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                             return;
                         }
                     },
-                    _ = tx.closed() => return, // the client went away: counted out at the gate
+                    _ = tx.closed() => {
+                        if let Some(t) = &mut trace { t.end("cancelled"); }
+                        return;
+                    }
                 }
             }
         };
@@ -1807,7 +1811,10 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
         // running there or a synchronous engine submit. After submit, Gen owns cancellation.
         let mut gen = tokio::select! {
             biased;
-            _ = tx.closed() => return,
+            _ = tx.closed() => {
+                if let Some(t) = &mut trace { t.end("cancelled"); }
+                return;
+            }
             r = start(&app, &p, pass, received_at) => match r {
                 Ok(g) => g,
                 Err(e) => {

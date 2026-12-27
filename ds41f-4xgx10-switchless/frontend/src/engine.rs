@@ -6,14 +6,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
 
 #[derive(Debug)]
 pub enum Event {
-    Tokens(Tokens),
+    Tokens(Tokens, Instant), // socket reader timestamp, before HTTP/SSE backpressure
     Done(Done),
 }
 
@@ -196,11 +196,12 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
         };
         match frame {
             Ok(Frame::Tokens(t)) => {
+                let received = Instant::now();
                 // The engine has already generated these IDs even if the HTTP request stops reading.
                 inner.generation_tokens.fetch_add(t.ids.len() as u64, Ordering::Relaxed);
                 let c = inner.conn.lock().unwrap();
                 if let Some(p) = c.pending.get(&t.req_id) {
-                    let _ = p.tx.send(Event::Tokens(t));
+                    let _ = p.tx.send(Event::Tokens(t, received));
                 }
             }
             Ok(Frame::Done(d)) => {
@@ -258,7 +259,7 @@ mod tests {
                 images: None,
                 prediction: Vec::new(),
             };
-            let (request, pending) = client.submit(submit(1)).unwrap();
+            let (request, mut pending) = client.submit(submit(1)).unwrap();
             let (marker, mut marker_events) = client.submit(submit(2)).unwrap();
             for req_id in [request, marker] {
                 let (ty, payload) = read_frame(&mut peer).await.unwrap().unwrap();
@@ -278,8 +279,22 @@ mod tests {
             assert_eq!(pending.len(), 1, "the first tokens are still buffered for the HTTP request");
             assert_eq!(client.generation_tokens(), 3, "decoded tokens count before HTTP delivery");
 
+            // Hold back the consumer until both frames are buffered. Bound the
+            // receive gap by the two writes, independently of dequeue timing.
+            let before_delay = Instant::now();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let before_second = Instant::now();
+            peer.write_all(&tokens(vec![8])).await.unwrap();
+            while pending.len() < 2 { tokio::task::yield_now().await; }
+            let buffered = Instant::now();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let Event::Tokens(_, a) = pending.recv().await.unwrap() else { panic!() };
+            let Event::Tokens(_, b) = pending.recv().await.unwrap() else { panic!() };
+            assert!(a <= before_delay && b >= before_second && b <= buffered);
+            assert!(b.duration_since(a) >= before_second.duration_since(before_delay));
+
             drop(pending);
-            peer.write_all(&tokens(vec![8, 9])).await.unwrap();
+            peer.write_all(&tokens(vec![9])).await.unwrap();
             drop(peer);
             task.await.unwrap().unwrap();
             assert_eq!(client.generation_tokens(), 5, "decoded tokens count after the HTTP request drops");

@@ -114,7 +114,7 @@ impl Generation {
         span.end_with_timestamp(self.start + to.duration_since(self.received));
     }
 
-    pub fn finish(&mut self, d: &Done, submitted: Instant, first: Option<Instant>, output: usize) {
+    pub fn finish(&mut self, d: &Done, submitted: Instant, first: Option<Instant>, output: usize, stopped: bool) {
         let now = Instant::now();
         let span = self.cx.span();
         span.set_attributes([
@@ -150,7 +150,8 @@ impl Generation {
                 KeyValue::new("engine.frame_gap_max_us", self.max_gap.as_micros() as i64),
             ]);
         }
-        self.end(if d.reason == DoneReason::Cancelled { "cancelled" } else { "completed" });
+        // The frontend cancels generation once a client-specified stop string matches.
+        self.end(if d.reason == DoneReason::Cancelled && !stopped { "cancelled" } else { "completed" });
     }
 
     pub fn end(&mut self, outcome: &'static str) {
@@ -209,16 +210,17 @@ mod tests {
         trace.frame(first);
         trace.frame(first + Duration::from_millis(30));
         let d = Done {
-            req_id: 10, reason: DoneReason::Stop, prompt_tokens: 5000, cached_tokens: 100, completion_tokens: 5,
+            req_id: 10, reason: DoneReason::Cancelled, prompt_tokens: 5000, cached_tokens: 100, completion_tokens: 5,
             queue_us: 100, prefill_us: 9400, decode_us: 30000, error: "private-marker".into(),
             stats: Some(SchedulerStats { prefill_wait_us: 500, decode_paused_us: 600, chunks: 2, tail_pairs: 7 }),
         };
-        trace.finish(&d, start + Duration::from_micros(500), Some(first), 5);
+        trace.finish(&d, start + Duration::from_micros(500), Some(first), 5, true);
         drop(trace);
         let spans = capture.0.lock().unwrap();
         assert_eq!(spans.len(), 4);
         let root = spans.iter().find(|s| s.span_kind == SpanKind::Server).unwrap();
         assert_eq!(root.parent_span_id.to_string(), "0123456789abcdef");
+        assert!(root.attributes.contains(&KeyValue::new("inference.outcome", "completed")));
         assert!(root.attributes.contains(&KeyValue::new("scheduler.tail_pairs", 7i64)));
         assert!(root.attributes.contains(&KeyValue::new("engine.frame_gap_p99_ms", 30i64)));
         assert!(root.attributes.contains(&KeyValue::new("inference.ttft_us", 10000i64)));
