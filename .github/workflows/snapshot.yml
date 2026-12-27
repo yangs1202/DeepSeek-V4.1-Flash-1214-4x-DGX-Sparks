@@ -1,0 +1,24 @@
+name: Snapshot retention
+
+on:
+  pull_request:
+    paths:
+      - 'ds41f-4xgx10-switchless/engine/server/serve.cpp'
+      - 'ds41f-4xgx10-switchless/engine/server/tests/snap_test.py'
+      - 'ds41f-4xgx10-switchless/engine/server/tests/snap_host_test.py'
+      - 'ds41f-4xgx10-switchless/engine/server/tests/serve_test.py'
+      - '.github/workflows/snapshot.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check snapshot thinning and optional anchors on CPU
+        run: python3 ds41f-4xgx10-switchless/engine/server/tests/snap_host_test.py
