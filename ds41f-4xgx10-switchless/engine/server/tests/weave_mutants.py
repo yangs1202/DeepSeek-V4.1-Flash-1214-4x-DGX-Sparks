@@ -60,6 +60,14 @@ MUTANTS = [
      "inline int turn_left(int turn, int slice) { return slice - turn + 1; }"),
     ("a spent turn's count is kept",
      "  turn = 0;\n  return true;", "  return true;"),
+    ("DSGB10_PF_ENGRAM_YIELD still holds the Engram layers back",
+     "  return engram_yield ? 0 : engram_layers;", "  return engram_layers;"),
+    ("the Engram layers yield with DSGB10_PF_ENGRAM_YIELD off",
+     "  return engram_yield ? 0 : engram_layers;", "  return 0;"),
+    ("one layer is charged the two-layer cost",
+     "uint32_t((uint64_t(pair_us) + 2ull * rows - 1) / (2ull * rows))", "uint32_t((uint64_t(pair_us) + rows - 1) / rows)"),
+    ("one layer's cost rounds down",
+     "(uint64_t(pair_us) + 2ull * rows - 1) / (2ull * rows)", "uint64_t(pair_us) / (2ull * rows)"),
 ]
 
 
