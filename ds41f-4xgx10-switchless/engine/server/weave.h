@@ -48,12 +48,13 @@ constexpr int slice_end(bool ced, bool replay, int begin, int rows, int end_laye
 
 constexpr bool tail_rows(int rows) { return rows >= 2049 && rows <= 3072; }
 
-// Last CED encoder chunk of a multi-chunk read. Only join two single-layer
-// slices, reserving time for the pending decode and keeping Engram pairs intact.
+// Only join two single-layer slices, reserving time for the pending decode
+// and keeping Engram pairs intact. Wider pieces require an aged CED read.
 constexpr int tail_slice_end(int begin, int rows, int end_layer, uint64_t no_yield_mask,
-                             uint32_t budget_us, uint32_t age_us, uint32_t decode_us, uint32_t pair_us) {
+                             uint32_t budget_us, uint32_t age_us, uint32_t decode_us, uint32_t pair_us,
+                             bool aged = false) {
   const int first = slice_end(true, false, begin, rows, end_layer, no_yield_mask);
-  if (!tail_rows(rows) || first != begin + 1 || first == end_layer ||
+  if ((!tail_rows(rows) && !(aged && rows > 3072)) || first != begin + 1 || first == end_layer ||
       !budget_us || !decode_us || !pair_us || uint64_t(age_us) + decode_us + pair_us > budget_us)
     return first;
   const int second = slice_end(true, false, first, rows, end_layer, no_yield_mask);
@@ -61,6 +62,42 @@ constexpr int tail_slice_end(int begin, int rows, int end_layer, uint64_t no_yie
 }
 
 constexpr uint64_t kWaitedEvery = 4;  // every fourth chunk is the longest-waiting read's
+
+// TP4 mixed CED only. Reserve a decode step and the guard before spending
+// time on the next non-preemptible Engram pair. Never defer the same turn
+// twice: a blocked decoder or an impossible target must not stop the read.
+struct FairBudget {
+  uint32_t target_us, guard_us, age_us, decode_us;
+
+  uint32_t slack_us() const {
+    const uint64_t spent = uint64_t(guard_us) + age_us + decode_us;
+    return spent < target_us ? target_us - spent : 0;
+  }
+
+  bool decode_first(bool deferred, int rows, uint32_t pair_us_per_row) const {
+    return !deferred && uint64_t(std::min(rows, 2048)) * pair_us_per_row > slack_us();
+  }
+
+  int rows(int limit, uint32_t pair_us_per_row) const {
+    // Below 2048 rows the normal slice grows to multiple layers, so
+    // further shrinking no longer reliably reduces the time to yield.
+    if (limit <= 2048 || !pair_us_per_row) return limit;
+    const uint32_t fit = slack_us() / pair_us_per_row;
+    if (fit >= uint32_t(limit)) return limit;
+    return std::max(2048, int(fit / 128) * 128);
+  }
+};
+
+// Keep odd picks for short requests and every fourth pick for the original
+// FIFO rule. On the intervening even picks use elapsed wait, not total age.
+template <class It>
+It aged_read(It first, It last, uint64_t no, double cutoff) {
+  if (no % kWaitedEvery != 2) return last;
+  It oldest = last;
+  for (It it = first; it != last; ++it)
+    if (it->t_chunk <= cutoff && (oldest == last || it->t_chunk < oldest->t_chunk)) oldest = it;
+  return oldest;
+}
 
 // A prompt read in progress, as the decisions see it.
 struct Entry {
@@ -138,11 +175,20 @@ struct Sched {
   // The requests decoding had a run (one that a new request cut short does not count), with reads in
   // progress or without: a read that arrives after it has its first chunk before their next.
   void ran() { decode_due = false; }
+  // With fair scheduling a stream of new submits must not keep replay's
+  // decode_due latched, even when replay itself did not set a deadline.
+  void after_run(bool interrupted, bool fair_read_waiting) {
+    if (!interrupted || fair_read_waiting) ran();
+  }
   // The read that has the next chunk, of chunk_rows rows at most. Its `again`: whether the chunk after
   // that is its own too when nothing arrives.
   template <class It>
   It chunk_to(It first, It last, int chunk_rows) {
-    const It it = pick(first, last, ++picks);
+    return assign(first, last, pick(first, last, picks + 1), chunk_rows);
+  }
+  template <class It>
+  It assign(It first, It last, It it, int chunk_rows) {
+    ++picks;
     it->picked = picks;
     it->pos += chunk_rows;
     it->again = it->pos < it->n && pick(first, last, picks + 1) == it;

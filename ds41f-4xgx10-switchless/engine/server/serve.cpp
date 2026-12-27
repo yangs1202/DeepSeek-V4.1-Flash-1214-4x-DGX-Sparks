@@ -606,6 +606,7 @@ struct Read : weave::Entry {
   int first_row = 0;
   float ops_gpu_ms = 0;       // its state operations' GPU time, read when another read took the marks
   double t_chunk = 0, idle_s = 0;  // when its last chunk ended; the time between its chunks, summed
+  uint32_t pair_us_per_row = 8;  // initial TP4 estimate, updated from full-width encoder slices
   bool replay_pending = false;     // CED encoder finished at n; awaiting separate replay-only phase
   bool replay_done = false;        // sampling phase completed (distinguishes cancel-before-replay from done)
   bool end_snap = false;           // endpoint snapshot at n was requested in encoder phase
@@ -634,6 +635,7 @@ class Server {
   // one is there), then the front-end's frames, then the work in flight: with prompt reads in progress a
   // chunk of one and a run of the requests decoding in turn (weave), else a run (run).
   void loop() {
+    bool serviced_event = false;
     while (!g_stop) {
       sweep();
       Event e;
@@ -642,6 +644,13 @@ class Server {
       if (owner_.active || pending_replay_serial_ != 0) {
         weave();
         continue;
+      }
+      if (fair_deferred_) {
+        fair_deferred_ = false;
+        if (!reads_.empty()) {
+          weave(true);
+          continue;
+        }
       }
       if (should_yield && !rot_.empty()) {
         grace_until_ = o_.weave_ms > 0 ? now_s() + 1e-3 * std::min(o_.weave_ms, 100) : 0;
@@ -654,6 +663,17 @@ class Server {
         ws_.ran();  // clear due so we fall through and service events/releases or blocked reads
         suppress_run = true;
       }
+      // Allow an admission between pieces, but not an unbounded stream of
+      // admissions ahead of reads that have already waited two targets.
+      if (serviced_event && !reads_.empty() && !rot_.empty() && fair_weave()) {
+        const double cutoff = now_s() - 2e-6 * pf_target_us();
+        if (std::any_of(reads_.begin(), reads_.end(), [cutoff](const Read& r) { return r.t_chunk <= cutoff; })) {
+          serviced_event = false;
+          weave();
+          continue;
+        }
+      }
+      serviced_event = true;
       if (!ready_.empty()) {
         admit(ready_.front());
         ready_.pop_front();
@@ -667,6 +687,7 @@ class Server {
           admit(e.rq);
         }
       } else if (!reads_.empty()) {
+        serviced_event = false;
         weave();
       } else if (!suppress_run && !rot_.empty() && !run()) {
         // nothing was admissible: wait a moment instead of spinning on the same state. Only an event
@@ -1218,18 +1239,44 @@ class Server {
     return v;
   }
 
+  bool fair_weave() const {
+    static const bool on = std::getenv("DSGB10_PF_FAIR") && std::strcmp(std::getenv("DSGB10_PF_FAIR"), "1") == 0;
+    return on && model::kRanks == 4 && o_.ced && o_.weave_ms > 0 && o_.weave_rows > 0 &&
+           (pf_slice_mask() & 2) && pf_deadline_on() && pf_due_first_on();
+  }
+
+  weave::FairBudget fair_budget(double now, double oldest, int active) const {
+    if (!active) return {pf_target_us(), pf_guard_us(), 0, 0};
+    const int bs = std::min(16, active);
+    const double measured = bs == 1 ? weave_step_ms_[1] : weave_step_ms_first_[bs];
+    const uint32_t step = measured > 0 ? (uint32_t)std::ceil(measured * 1000) : (bs == 1 ? 26000u : 38000u);
+    const uint32_t reserve = std::max(step, model::batch_tail_us(bs, model::ops::spec_body(bs) + 1));
+    const double age = oldest > 0 ? std::clamp((now - oldest) * 1e6, 0.0, double(UINT32_MAX)) : 0;
+    return {pf_target_us(), pf_guard_us(), (uint32_t)std::ceil(age), reserve};
+  }
+
   static uint32_t pf_guard_us() {
     static const uint32_t v =
         std::getenv("DSGB10_PF_GUARD_US") ? (uint32_t)std::max(0, std::atoi(std::getenv("DSGB10_PF_GUARD_US"))) : 6000u;
     return v;
   }
 
-  double oldest_live_decode_enqueue_s() const {
+  double oldest_live_decode_enqueue_s(int* active = nullptr) const {
     double oldest = 0.0;
+    const bool fair = fair_weave();
+    int count = 0;
     for (const Flight& f : rot_) {
+      if (fair) {
+        // A paused session that lost its slot cannot run during a slice.
+        const auto it = sess_.find(f.rq.h.session_id);
+        if (it == sess_.end() || it->second.slot < 0 || !fits(it->second.slot, need_clamped(f.rq))) continue;
+      }
+      ++count;
       if (f.last_token_enqueue_s > 0.0 && (oldest == 0.0 || f.last_token_enqueue_s < oldest))
         oldest = f.last_token_enqueue_s;
     }
+    if (active) *active = count;
+    if (fair && !count) return 0.0;
     return oldest > 0.0 ? oldest : last_decode_out_s_;
   }
 
@@ -1270,7 +1317,7 @@ class Server {
   // interleave pauses after weave_ms (run, due), and so on (weave.h: which read, and what is next); the
   // loop takes the front-end's frames between the two, so a request that arrives waits for one chunk at
   // most.
-  void weave() {
+  void weave(bool deferred = false) {
     if (ws_.decode_due) {
       if (!rot_.empty()) {
         run();
@@ -1314,9 +1361,32 @@ class Server {
       if (chunk(*it, has_decoders)) settle(it);
       return;
     }
-    if (has_decoders && model::pf_segment() == 2 && (pf_slice_mask() & 1) && reads_.size() >= 2 &&
+    const bool fair = has_decoders && fair_weave();
+    const double now = fair ? now_s() : 0;
+    const auto aged = fair ? weave::aged_read(reads_.begin(), reads_.end(), ws_.picks + 1, now - 2e-6 * pf_target_us())
+                           : reads_.end();
+    const auto next = aged != reads_.end() ? aged : weave::pick(reads_.begin(), reads_.end(), ws_.picks + 1);
+    int limit = active_chunk_rows(has_decoders);
+    if (fair && next->ced && !next->resume && !next->owns_images && !Io::cancelled(next->f.rq)) {
+      int active = 0;
+      const double oldest = oldest_live_decode_enqueue_s(&active);
+      const auto budget = fair_budget(now, oldest, active);
+      if (active && budget.decode_first(deferred, std::min(limit, next->n - next->pos), next->pair_us_per_row)) {
+        // run() may change the read list. Re-select on return to the loop.
+        fair_deferred_ = true;
+        deadline_.pending = true;
+        deadline_.oldest_enqueue_s = oldest;
+        if (!run()) {
+          deadline_.pending = false;
+          deadline_.oldest_enqueue_s = 0.0;
+        }
+        return;
+      }
+      if (active) limit = budget.rows(limit, next->pair_us_per_row);
+    }
+    if (aged == reads_.end() && has_decoders && model::pf_segment() == 2 && (pf_slice_mask() & 1) && reads_.size() >= 2 &&
         rot_.size() >= 1 && rot_.size() <= 14) {
-      const auto it1 = weave::pick(reads_.begin(), reads_.end(), ws_.picks + 1);
+      const auto it1 = next;
       if (pair_eligible(*it1)) {
         const auto it2 = pick_second_for_pair(it1);
         if (it2 != reads_.end() && pair_schedule_ok(it1->n + it2->n, (int)rot_.size())) {
@@ -1342,8 +1412,8 @@ class Server {
         }
       }
     }
-    const auto it = ws_.chunk_to(reads_.begin(), reads_.end(), active_chunk_rows(has_decoders));
-    if (chunk(*it, has_decoders)) settle(it);
+    ws_.assign(reads_.begin(), reads_.end(), next, limit);
+    if (chunk(*next, has_decoders, limit)) settle(next);
   }
 
   // Finish any in-progress sliced prefill piece before shutdown (g_stop) so all ranks stay
@@ -1773,7 +1843,7 @@ class Server {
 
   // Match the single-step speculative decoder. Without a measured cost and
   // a token timestamp for every live flight, keep the original boundary.
-  int tail_end(int normal, double oldest) const {
+  int tail_end(int normal, double oldest, bool aged) const {
     if (!owner_.pair_us || rot_.empty() || rot_.size() > 2 || !m_.spec()) return normal;
     const int bs = (int)rot_.size();
     if (bs == 2 && (m_.spec_batch_rows() < 4 || m_.spec_batch_entries() < 2)) return normal;
@@ -1786,7 +1856,7 @@ class Server {
     const uint32_t decode = std::max((uint32_t)std::ceil(1e3 * step_ms),
                                      model::batch_tail_us(bs, model::ops::spec_body(bs) + 1));
     return weave::tail_slice_end(owner_.next_layer, owner_.rows, owner_.end_layer, kEngramNoYieldMask,
-                                 budget, (uint32_t)std::ceil(age), decode, owner_.pair_us);
+                                 budget, (uint32_t)std::ceil(age), decode, owner_.pair_us, aged);
   }
 
   // Execute one layer slice of the currently owned interruptible prefill piece.
@@ -1804,17 +1874,21 @@ class Server {
     const int lbeg = owner_.next_layer;
     int lend = draining_stop ? owner_.end_layer
                              : weave::slice_end(owner_.ced, owner_.replay, lbeg, owner_.rows, owner_.end_layer, kEngramNoYieldMask);
-    const bool tail = model::kRanks == 4 && pf_tail_pair_on() && !draining_stop && !owner_.cancelled &&
-                      owner_.ced && !owner_.replay && owner_.split_replay && !r.resume && owner_.pos > r.q &&
-                      weave::tail_rows(owner_.rows) && o_.spec && pf_deadline_on() && pf_due_first_on();
+    const bool measure = !draining_stop && owner_.ced && !owner_.replay && !r.resume &&
+                         owner_.rows >= 2048 && !rot_.empty() && fair_weave();
+    const bool aged = measure && r.idle_s - owner_.idle_before >= 2e-6 * pf_target_us();
+    const bool tail = model::kRanks == 4 && pf_tail_pair_on() && owner_.split_replay && owner_.pos > r.q &&
+                      weave::tail_rows(owner_.rows) && pf_deadline_on() && pf_due_first_on();
+    const bool join = (tail || aged) && !draining_stop && !owner_.cancelled &&
+                      owner_.ced && !owner_.replay && !r.resume && o_.spec;
     if (!draining_stop && !rot_.empty() && pf_deadline_on()) {
       const double old = oldest_live_decode_enqueue_s();
       if (old > 0.0) {
         deadline_.pending = true;
         deadline_.oldest_enqueue_s = old;
-        if (tail) {
+        if (join) {
           const int normal = lend;
-          lend = tail_end(normal, old);
+          lend = tail_end(normal, old, aged);
           if (lend > normal) ++tu.tail_pairs;  // exclude mandatory Engram pairs
         }
       }
@@ -1841,7 +1915,7 @@ class Server {
       c.next = (last_slice && !owner_.cancelled) ? owner_.next_rows : 0;
     }
     const bool sl_trace = gap_trace_lvl() > 0;
-    const double t_sl0 = (sl_trace || tail) ? now_s() : 0.0;
+    const double t_sl0 = (sl_trace || join || measure) ? now_s() : 0.0;
     uint64_t k = ~0ull;
     {
       WatchdogGuard wd_guard(wd_);
@@ -1865,12 +1939,13 @@ class Server {
         }
       }
     }
-    const double sl_ms = (sl_trace || tail) ? (now_s() - t_sl0) * 1e3 : 0.0;
-    if (tail && !last_slice) {
+    const double sl_ms = (sl_trace || join || measure) ? (now_s() - t_sl0) * 1e3 : 0.0;
+    if ((join || measure) && !last_slice) {
       // The initial Engram pair [0,2) seeds this chunk's estimate. Retain
       // the slowest observed cost normalized to two layers until owner reset.
       const double us = 2e3 * sl_ms / (lend - lbeg);
       owner_.pair_us = std::max(owner_.pair_us, (uint32_t)std::ceil(std::min<double>(UINT32_MAX, us)));
+      if (measure) r.pair_us_per_row = std::max(1u, (uint32_t)std::ceil(double(owner_.pair_us) / owner_.rows));
     }
     if (sl_trace) {
       int compat = 0;
@@ -1939,7 +2014,7 @@ class Server {
   // The next chunk of r's read, of at most prefill_rows rows; a short remainder as one step. With it, at
   // once, what may not be parted from it (weave.h). True when the read is over: its last chunk ran (its
   // sample: r.first), or its client cancelled.
-  bool chunk(Read& r, bool has_decoders) {
+  bool chunk(Read& r, bool has_decoders, int row_limit = 0) {
     if (owner_.active && owner_.serial == r.serial) return step_owner(r, false);
     Flight& f = r.f;
     const std::vector<int32_t>& prompt = r.prompt();
@@ -1950,6 +2025,7 @@ class Server {
       die("serve: req %llu: its session is not in slot %d at position %d as its read left it",
           (unsigned long long)f.rq.h.req_id, s, r.pos);
     Turn& tu = r.tu();
+    const double idle_before = r.idle_s;
     r.idle_s += now_s() - r.t_chunk;
     if (r.replay_pending) {
       if (Io::cancelled(f.rq)) return true;
@@ -1991,7 +2067,7 @@ class Server {
     for (;;) {
       if (Io::cancelled(f.rq)) return true;
       const int pos = r.pos;
-      const int base_cr = active_chunk_rows(has_decoders);
+      const int base_cr = row_limit > 0 ? row_limit : active_chunk_rows(has_decoders);
       int cr = (has_decoders && ced) ? weave::ced_chunk_rows(r.n - pos, base_cr, kReplay) : base_cr;
       weave::Last pf_copy = ws_.pf;
       const weave::Piece pc = weave::piece(r, pf_copy, cr, kReplay);
@@ -2016,6 +2092,7 @@ class Server {
         owner_.pc_last = last;
         owner_.pc_fresh = pc.fresh;
         owner_.pc_more = pc.more;
+        owner_.idle_before = idle_before;
         owner_.pos = pos;
         owner_.rows = R;
         const int rest = n - pos - R;
@@ -2436,7 +2513,8 @@ class Server {
     weave_until_ = 0;
     // the interleave: a run that a new request cut short is not the run after a chunk (weave.h): the next is.
     // Must also clear decode_due while pending_replay_serial_ != 0 because loop() skips io_.pop() until replay finishes.
-    if (owner_.active || pending_replay_serial_ != 0 || !io_.next_submit() || grace_until_ > 0) ws_.ran();
+    const bool interrupted = !owner_.active && pending_replay_serial_ == 0 && io_.next_submit() && grace_until_ <= 0;
+    ws_.after_run(interrupted, !reads_.empty() && fair_weave());
     std::vector<Flight> paused;
     for (size_t k = 0; k < fl.size(); ++k) {
       fl[k].t_paused = now_s();
@@ -3063,6 +3141,7 @@ class Server {
   double weave_step_ms_[17] = {};        // measured EMA consecutive-step duration (ms) by active batch size 1..16
   double weave_step_ms_first_[17] = {};  // measured EMA 1-step (launch->wait) duration (ms) by active batch size 1..16
   bool yield_decode_ = false;   // true after a whole() prefill so active decoders run before the next admission
+  bool fair_deferred_ = false;  // at most one extra decode before a new CED piece
   struct DecodeDeadline {
     bool pending = false;
     double oldest_enqueue_s = 0.0;
@@ -3083,6 +3162,7 @@ class Server {
     int pos = 0;
     int rows = 0;
     int rows2 = 0;
+    double idle_before = 0;  // cumulative wait before this encoder chunk
     uint32_t pair_us = 0;
     int next_rows = 0;
     int next_layer = 0;
