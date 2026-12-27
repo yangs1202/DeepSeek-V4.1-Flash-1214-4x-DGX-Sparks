@@ -2445,9 +2445,10 @@ class Server {
 
     const double start = now_s();
     const auto why = decode_one(f, turns, steps);
-    if (why != kPaused || g_stop || f.last_token_enqueue_s < start || Io::cancelled(f.rq) ||
-        pending_admission() || (int)f.out.size() >= (int)f.rq.h.max_new_tokens)
-      return why;
+    if (why != kPaused || g_stop || f.last_token_enqueue_s < start) return why;
+    const int rows = std::max(1, f.next_rows);
+    const int left = (int)f.rq.h.max_new_tokens - (int)f.out.size();
+    if (!weave::DecodeBudget::can_extend(Io::cancelled(f.rq), pending_admission() != nullptr, left, rows)) return why;
     const double now = now_s();
     Read* read = nullptr;
     for (Read& r : reads_) {
@@ -2455,13 +2456,14 @@ class Server {
       else if (now - r.t_chunk >= 2e-6 * pf_target_us()) return why;
     }
     if (!read || read->resume || read->owns_images || Io::cancelled(read->f.rq)) return why;
-    // Here the clock starts at the *end* of the last prefill slice. Reserve
-    // the slower of the measured first step and the solo cost estimate.
-    const auto budget = fair_budget(now, read->t_chunk, 1);
+    // Price the entire continuation before granting it, even if decode_one
+    // later trims or invalidates it. Keep one deadline across both steps.
+    auto budget = fair_budget(now, read->t_chunk, 1);
+    budget.decode_us = std::max(budget.decode_us, model::batch_tail_us(1, model::ops::spec_body(rows) + 1));
     if (!f.decode_budget.allow(budget, read->extra_decode_us, read->n - read->q <= 2048,
                                us(start - f.t_paused), us(now - start)))
       return why;
-    deadline_.oldest_enqueue_s = f.last_token_enqueue_s;
+    deadline_.oldest_enqueue_s = read->t_chunk;
     const auto result = decode_one(f, turns, 1);
     f.decode_budget.charge(read->extra_decode_us, us(now_s() - now));
     return result;

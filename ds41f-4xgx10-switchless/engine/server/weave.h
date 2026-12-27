@@ -96,6 +96,11 @@ struct DecodeBudget {
   uint64_t spent_us = 0;
   unsigned turns = 0, extras = 0;
 
+  // A length stop can feed the final token in an extra KV-only launch.
+  static bool can_extend(bool cancelled, bool pending, int remaining, int rows) {
+    return !cancelled && !pending && remaining > rows;
+  }
+
   bool allow(const FairBudget& read, uint64_t read_spent_us, bool short_read,
              uint64_t paused_us, uint64_t first_us) {
     // Count only contested turns. Do not bank missed opportunities.

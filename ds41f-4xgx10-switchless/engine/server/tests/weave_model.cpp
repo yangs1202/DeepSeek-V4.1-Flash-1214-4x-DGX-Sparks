@@ -479,6 +479,8 @@ static bool fair_replay() {
 
 static bool decode_budget() {
   using namespace srv::weave;
+  if (DecodeBudget::can_extend(true, false, 10, 1) || DecodeBudget::can_extend(false, false, 1, 1) ||
+      DecodeBudget::can_extend(false, false, 5, 5) || !DecodeBudget::can_extend(false, false, 6, 5)) return false;
   auto fourth = [](FairBudget b, uint64_t decoder, uint64_t read, bool small, uint64_t pause, uint64_t first) {
     DecodeBudget d;
     d.spent_us = decoder;
@@ -486,6 +488,11 @@ static bool decode_budget() {
     return d.allow(b, read, small, pause, first);
   };
   const FairBudget b{96000, 6000, 50000, 40000};
+  // A one-row estimate fits in 26 ms, but a five-row continuation does not.
+  if (!fourth({96000, 6000, 64000, 19928}, 0, 0, false, 30000, 22000) ||
+      fourth({96000, 6000, 64000, 32648}, 0, 0, false, 30000, 22000) ||
+      fourth({96000, 6000, 22000, 32648}, 1974000, 0, false, 30000, 22000) ||
+      fourth({96000, 6000, 22000, 32648}, 0, 1974000, false, 30000, 22000)) return false;
   if (!fourth(b, 1960000, 1960000, false, 10000, 40000) ||
       fourth(b, 1960001, 0, false, 10000, 40000) || fourth(b, 0, 1960001, false, 10000, 40000) ||
       fourth(b, 0, 1, true, 10000, 40000) || fourth(b, 0, 0, false, 9999, 40000) ||
@@ -505,7 +512,7 @@ static bool decode_budget() {
 // Fixed service times, not wall-clock GPU measurements. One decoder and
 // either a long encoder or consecutive small reads (4 interior boundaries,
 // then the final encoder slice and two replay slices). Preserve total work.
-static bool decode_replay(int steps, bool small) {
+static bool decode_replay(int steps, bool small, bool queued = false) {
   using namespace srv::weave;
   const int pieces = small ? 70 * 7 : 720;
   const int slice = 29000, step = 29000;
@@ -522,18 +529,21 @@ static bool decode_replay(int steps, bool small) {
       now += step;
       if (!--left) decoded = now;
       const bool interior = small ? i % 7 < 4 : i % 16 != 15;
-      if (enabled && left && interior && d.allow({96000, 6000, step, step}, read, small, slice, step)) {
+      if (enabled && interior && DecodeBudget::can_extend(false, queued, left, 1) &&
+          d.allow({96000, 6000, step, step}, read, small, slice, step)) {
         now += step;
         d.charge(read, step);
         if (!--left) decoded = now;
       }
     }
     if (left) decoded = now += left * step;
-    std::printf("synthetic budget=%d small=%d steps=%d decode_ms=%d prefill_ms=%d extras=%u\n",
-                int(enabled), int(small), steps, decoded / 1000, prefilled / 1000, d.extras);
+    std::printf("synthetic budget=%d small=%d queued=%d steps=%d decode_ms=%d prefill_ms=%d extras=%u\n",
+                int(enabled), int(small), int(queued), steps, decoded / 1000, prefilled / 1000, d.extras);
     if (now != steps * step + pieces * slice || d.spent_us > DecodeBudget::limit_us) return false;
     if (!enabled) baseline = decoded;
-    else {
+    else if (queued) {
+      if (d.turns || d.extras || decoded != baseline) return false;
+    } else {
       // Four interior boundaries earn one extension per seven-slice read.
       // A long owner reaches the shared time cap before decode finishes.
       const unsigned expected = small ? steps / 8 : DecodeBudget::limit_us / step;
@@ -544,7 +554,8 @@ static bool decode_replay(int steps, bool small) {
 }
 
 int main() {
-  if (!decode_budget() || !decode_replay(570, false) || !decode_replay(900, false) || !decode_replay(420, true))
+  if (!decode_budget() || !decode_replay(570, false) || !decode_replay(900, false) ||
+      !decode_replay(420, true) || !decode_replay(420, true, true))
     return std::printf("decode budget failed\n"), 1;
   if (!fair_turns() || !fair_replay()) return std::printf("fair scheduling failed\n"), 1;
   if (!local_pair_rewind()) return std::printf("local_pair_rewind failed\n"), 1;
