@@ -43,7 +43,7 @@ Rank 0 → front-end
 |---|---|---|
 | 0x81 | `HELLO` | `{u32 version; u32 max_context; u32 vocab_size; u32 eos_id; u32 max_sessions; u32 name_len}`, `char name[name_len]` |
 | 0x82 | `TOKENS` | `{u64 req_id; u32 n; u32 flags}`, `u32 ids[n]`, then `f32 logprob[n]` if `flags & 1`, then `n * n_top` pairs `{u32 id; f32 logprob}` if `flags & 2` |
-| 0x83 | `DONE` | `DoneHeader`, `char error[error_len]` |
+| 0x83 | `DONE` | `DoneHeader`, `char error[error_len]`, optional `SchedulerStats` |
 
 ```
 struct SubmitHeader {            // 72 bytes
@@ -55,7 +55,7 @@ struct SubmitHeader {            // 72 bytes
   float    top_p;                // 1 = off
   uint32_t top_k;                // 0 = off
   uint32_t max_new_tokens;       // >= 1; the front-end has already clamped it to the context
-  uint32_t flags;                // 1 SEED, 2 KEEP (keep the session after DONE), 4 LOGPROBS, 8 IMAGES, 16 PREDICTION
+  uint32_t flags;                // 1 SEED, 2 KEEP, 4 LOGPROBS, 8 IMAGES, 16 PREDICTION, 32 SCHEDULER_STATS
   uint32_t n_top_logprobs;       // 0..20, with LOGPROBS
   uint32_t prefix_hint;          // prompt tokens the front-end expects to match the session
   uint32_t n_stop_ids;           // token ids that end generation (the front-end sends EOS here)
@@ -73,9 +73,22 @@ struct DoneHeader {              // 56 bytes
   uint64_t prefill_us;           // prefill started → first token sampled
   uint64_t decode_us;            // first token → DONE
   uint32_t error_len;
-  uint32_t reserved;
+  uint32_t stats_len;            // formerly reserved: 0 or 24 bytes after the error text
+};
+
+struct SchedulerStats {          // 24 bytes
+  uint64_t prefill_wait_us;      // time between slices and chunks of the initial prefill
+  uint64_t decode_paused_us;     // time waiting between decode runs, excluding resume work
+  uint32_t chunks;               // completed chunks of the initial prefill
+  uint32_t tail_pairs;           // extra joins of two single-layer slices in the CED tail
 };
 ```
+
+With tracing enabled the front-end sets `SCHEDULER_STATS` on each `SUBMIT`. It adds no request
+bytes. Rank 0 appends the trailer only for flagged requests, including early `DONE` frames.
+Requests that never start have zero counters. Mandatory Engram pairs do not count as tail joins.
+Older engines and the mock can ignore the flag and return `stats_len = 0` (stats unavailable).
+The wait times are already included in `prefill_us` and `decode_us`, respectively.
 
 ## Requests
 

@@ -231,7 +231,7 @@ class Io {
     wcv_.notify_one();
   }
   void done(const Request& rq, uint32_t reason, uint32_t cached, uint32_t sent, double t_start, double t_first,
-            std::string err = "") {
+            std::string err = "", fe::SchedulerStats stats = {}) {
     // cut short by the server's stop, an answer is an error to its client, not a finished one
     if (reason == fe::kCancelled && Io::stopping(rq)) reason = fe::kError, err = "the server is stopping";
     const double t_end = now_s();
@@ -246,7 +246,11 @@ class Io {
     d.prefill_us = us(t_first - t_start);
     d.decode_us = us(t_end - t_first);
     d.error_len = (uint32_t)err.size();
-    send(rq.conn, Frame(fe::kDone).add(&d).add(err.data(), err.size()).take());
+    if (rq.h.flags & fe::kFlagSchedulerStats) d.stats_len = sizeof stats;
+    Frame frame(fe::kDone);
+    frame.add(&d).add(err.data(), err.size());
+    if (d.stats_len) frame.add(&stats);
+    send(rq.conn, frame.take());
     if (!err.empty()) std::printf("serve: request %llu: %s\n", (unsigned long long)rq.h.req_id, err.c_str());
   }
   static bool cancelled(const Request& r) {
@@ -538,6 +542,7 @@ struct Turn {
   double ops_ms = 0, ops_gpu_ms = 0, rows_ms = 0, tail_ms = 0, dec1_ms = -1;
   float pf[4] = {};
   int chunks = 0;
+  uint32_t tail_pairs = 0;
   bool pending = false;  // the last chunk's split, read once the first token is out
   void add_split(const model::Model& m) {
     float f[4];
@@ -560,6 +565,8 @@ struct Flight {
   double t_start = 0, t_first = 0, t_paused = 0;
   double last_token_enqueue_s = 0.0;  // wall-clock timestamp of last token frame enqueued to frontend
   double paused_s = 0, resume_s = 0, dec_s = 0;  // waiting in turn, resuming (to each first token), decoding
+  uint64_t prefill_wait_us = 0;
+  fe::SchedulerStats stats() const { return {prefill_wait_us, us(paused_s), (uint32_t)tu.chunks, tu.tail_pairs}; }
   int slices = 0, decoded = 0, batched = 0;  // runs; tokens decoded, of them in batches
   DecodeEnd de;                      // the slices' drafts, summed
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) from slice to slice
@@ -1805,7 +1812,11 @@ class Server {
       if (old > 0.0) {
         deadline_.pending = true;
         deadline_.oldest_enqueue_s = old;
-        if (tail) lend = tail_end(lend, old);
+        if (tail) {
+          const int normal = lend;
+          lend = tail_end(normal, old);
+          if (lend > normal) ++tu.tail_pairs;  // exclude mandatory Engram pairs
+        }
       }
     }
     const bool first_slice = owner_.replay ? (lbeg == 20) : (lbeg == 0);
@@ -2118,7 +2129,10 @@ class Server {
     S->pf = r.all_pf && q <= r.src_pf ? pos : std::min(r.src_pf, q);
     const double t_first = now_s();
     if (resume) f.resume_s += t_first - r.t0;
-    else f.t_first = t_first;
+    else {
+      f.t_first = t_first;
+      f.prefill_wait_us = us(r.idle_s);
+    }
     if (ced && !cancelled) S->dec_lo = n - kReplay;
     auto drain = [&] {
       WatchdogGuard wd_guard(wd_);
@@ -2771,7 +2785,7 @@ class Server {
     bool retiring = false;  // sticky even across the grace period and without early DONE
     auto end_now = [&](int k, Flight& f, uint32_t reason) {
       flush_k(k);  // always enqueue Tokens before Done
-      io_.done(f.rq, reason, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first);
+      io_.done(f.rq, reason, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, "", f.stats());
       f.t_done = now_s(), f.why_done = reason;
       retiring = true;
     };
@@ -2955,7 +2969,7 @@ class Server {
   void finish(Flight& f, uint32_t why) {
     const fe::SubmitHeader& h = f.rq.h;
     const std::string err = why == fe::kError ? "numerical_corruption: invalid numerical state detected" : "";
-    if (f.t_done <= 0) io_.done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, err);
+    if (f.t_done <= 0) io_.done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, err, f.stats());
     Io::forget(f.rq);
     const double t_end = f.t_done > 0 ? f.t_done : now_s();  // DSGB10_END_EARLY: its DONE went out inside its run
     flying_.erase(h.session_id);

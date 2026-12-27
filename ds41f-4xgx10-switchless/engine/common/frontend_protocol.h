@@ -19,7 +19,7 @@ enum MsgType : uint16_t {
   // rank 0 -> front-end
   kHelloEngine = 0x81,  // HelloEngine, char name[name_len]
   kTokens = 0x82,       // TokensHeader, uint32 ids[n], [float logprob[n]], [TopLogprob top[n * n_top]]
-  kDone = 0x83,         // DoneHeader, char error[error_len]
+  kDone = 0x83,         // DoneHeader, char error[error_len], [SchedulerStats]
 };
 
 struct FrameHeader {
@@ -44,6 +44,7 @@ enum SubmitFlags : uint32_t {
   // prompt[] (before the image part). Drafts only: the engine verifies every token. Only requests with a prediction
   // set it, and only a front-end started with --prediction; other SUBMITs are unchanged.
   kFlagPrediction = 16,
+  kFlagSchedulerStats = 32,  // accept a SchedulerStats trailer in DONE
 };
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
@@ -127,7 +128,14 @@ struct DoneHeader {
   uint64_t prefill_us;         // prefill start -> first token
   uint64_t decode_us;          // first token -> DONE
   uint32_t error_len;
-  uint32_t reserved;
+  uint32_t stats_len;  // 0 (legacy) or sizeof(SchedulerStats), after the error text
+};
+
+struct SchedulerStats {
+  uint64_t prefill_wait_us;
+  uint64_t decode_paused_us;
+  uint32_t chunks;
+  uint32_t tail_pairs;
 };
 
 static_assert(sizeof(FrameHeader) == 8);
@@ -141,5 +149,6 @@ static_assert(sizeof(TopLogprob) == 8);
 static_assert(sizeof(ImageSpan) == 16);
 static_assert(sizeof(DoneHeader) == 56);
 static_assert(offsetof(DoneHeader, queue_us) == 24);
+static_assert(sizeof(SchedulerStats) == 24);
 
 }  // namespace fe

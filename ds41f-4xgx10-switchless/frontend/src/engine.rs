@@ -76,6 +76,9 @@ impl EngineClient {
     pub fn submit(&self, mut s: Submit) -> Result<(u64, mpsc::UnboundedReceiver<Event>), String> {
         let req_id = self.inner.next_req.fetch_add(1, Ordering::Relaxed);
         s.req_id = req_id;
+        if crate::telemetry::enabled() {
+            s.flags |= crate::protocol::FLAG_SCHEDULER_STATS;
+        }
         let n_top = if s.flags & crate::protocol::FLAG_LOGPROBS != 0 { s.n_top_logprobs } else { 0 };
         // Encode the submit frame (including large prompts and image row buffers) before locking
         // `conn`, so encoding never blocks incoming token dispatch for other active sessions.
@@ -135,6 +138,7 @@ async fn run(inner: Arc<Inner>) {
                         prefill_us: 0,
                         decode_us: 0,
                         error: "engine connection lost".into(),
+                        stats: None,
                     }));
                 }
             }
@@ -267,6 +271,7 @@ mod tests {
             let done = Frame::Done(Done {
                 req_id: marker, reason: DoneReason::Cancelled, prompt_tokens: 1, cached_tokens: 0,
                 completion_tokens: 0, queue_us: 0, prefill_us: 0, decode_us: 0, error: String::new(),
+                stats: None,
             });
             peer.write_all(&done.encode()).await.unwrap();
             assert!(matches!(marker_events.recv().await, Some(Event::Done(d)) if d.req_id == marker));

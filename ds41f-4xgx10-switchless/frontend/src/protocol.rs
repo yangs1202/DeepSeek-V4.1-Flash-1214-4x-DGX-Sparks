@@ -11,6 +11,7 @@ pub const MAX_FRAME: usize = crate::vision::MAX_IMAGES * crate::vision::MAX_IMAG
 
 /// A SUBMIT's fields before stop_ids[] (docs/protocol.md).
 const SUBMIT_FIXED: usize = 72;
+const SCHEDULER_STATS_LEN: u32 = 24;
 
 pub const T_HELLO: u16 = 0x01;
 pub const T_SUBMIT: u16 = 0x02;
@@ -29,6 +30,8 @@ pub const FLAG_IMAGES: u32 = 8;
 /// reserved word. Drafts only (the engine verifies every token); only requests with a prediction set
 /// it, and only with `--prediction`.
 pub const FLAG_PREDICTION: u32 = 16;
+/// Accept an optional SchedulerStats trailer in DONE.
+pub const FLAG_SCHEDULER_STATS: u32 = 32;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
@@ -118,6 +121,14 @@ pub struct Tokens {
     pub top: Option<Vec<(u32, f32)>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct SchedulerStats {
+    pub prefill_wait_us: u64,
+    pub decode_paused_us: u64,
+    pub chunks: u32,
+    pub tail_pairs: u32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Done {
     pub req_id: u64,
@@ -129,6 +140,7 @@ pub struct Done {
     pub prefill_us: u64,
     pub decode_us: u64,
     pub error: String,
+    pub stats: Option<SchedulerStats>,
 }
 
 /// A decoded frame, either direction.
@@ -243,8 +255,12 @@ impl Frame {
             Frame::Done(d) => {
                 let mut w = W::new(T_DONE);
                 w.u64(d.req_id).u32(d.reason as u32).u32(d.prompt_tokens).u32(d.cached_tokens).u32(d.completion_tokens);
-                w.u64(d.queue_us).u64(d.prefill_us).u64(d.decode_us).u32(d.error.len() as u32).u32(0);
+                let stats_len = if d.stats.is_some() { SCHEDULER_STATS_LEN } else { 0 };
+                w.u64(d.queue_us).u64(d.prefill_us).u64(d.decode_us).u32(d.error.len() as u32).u32(stats_len);
                 w.0.extend_from_slice(d.error.as_bytes());
+                if let Some(s) = d.stats {
+                    w.u64(s.prefill_wait_us).u64(s.decode_paused_us).u32(s.chunks).u32(s.tail_pairs);
+                }
                 w.finish()
             }
         }
@@ -355,9 +371,19 @@ impl Frame {
                 let prefill_us = r.u64()?;
                 let decode_us = r.u64()?;
                 let n = r.u32()? as usize;
-                r.u32()?;
+                let stats_len = r.u32()?;
                 let error = String::from_utf8_lossy(r.bytes(n)?).into_owned();
-                Frame::Done(Done { req_id, reason, prompt_tokens, cached_tokens, completion_tokens, queue_us, prefill_us, decode_us, error })
+                let stats = match stats_len {
+                    0 => None,
+                    SCHEDULER_STATS_LEN => Some(SchedulerStats {
+                        prefill_wait_us: r.u64()?,
+                        decode_paused_us: r.u64()?,
+                        chunks: r.u32()?,
+                        tail_pairs: r.u32()?,
+                    }),
+                    _ => return Err(format!("DONE: invalid scheduler stats length {stats_len}")),
+                };
+                Frame::Done(Done { req_id, reason, prompt_tokens, cached_tokens, completion_tokens, queue_us, prefill_us, decode_us, error, stats })
             }
             _ => return Err(format!("unknown frame type {ty:#x}")),
         };
@@ -522,6 +548,13 @@ mod tests {
         assert_eq!(u32::from_le_bytes(b[8 + 64..8 + 68].try_into().unwrap()), 3); // n_prompt at offset 64
         assert_eq!(u32::from_le_bytes(b[8 + 68..8 + 72].try_into().unwrap()), 0); // reserved: no prediction
         assert_eq!(Frame::decode(T_SUBMIT, &b[8..], |_| 0).unwrap(), Frame::Submit(s.clone()));
+        // The stats request changes only the flags word, so older engines can ignore it.
+        let mut traced = s.clone();
+        traced.flags |= FLAG_SCHEDULER_STATS;
+        let mut expected = b.clone();
+        expected[8 + 48] |= 32;
+        assert_eq!(Frame::Submit(traced.clone()).encode(), expected);
+        assert_eq!(Frame::decode(T_SUBMIT, &expected[8..], |_| 0).unwrap(), Frame::Submit(traced));
         // copy drafts: a prediction rides after the prompt, its count in the reserved word; without the flag
         // the frame is the one of before, whatever the field holds
         let mut p = s.clone();
@@ -542,12 +575,45 @@ mod tests {
             prefill_us: 6,
             decode_us: 7,
             error: "x".into(),
+            stats: None,
         };
         let b = Frame::Done(d.clone()).encode();
         assert_eq!(b.len(), 8 + 56 + 1);
+        assert_eq!(&b[8 + 52..], b"\0\0\0\0x");
         assert_eq!(Frame::decode(T_DONE, &b[8..], |_| 0).unwrap(), Frame::Done(d));
         let t = Tokens { req_id: 2, ids: vec![5, 6], logprobs: Some(vec![-0.5, -1.0]), top: Some(vec![(5, -0.5), (6, -1.0)]) };
         let b = Frame::Tokens(t.clone()).encode();
         assert_eq!(Frame::decode(T_TOKENS, &b[8..], |_| 1).unwrap(), Frame::Tokens(t));
+    }
+
+    #[test]
+    fn done_scheduler_stats_follow_error_text() {
+        let stats = SchedulerStats { prefill_wait_us: 1 << 40, decode_paused_us: 1 << 41, chunks: 3, tail_pairs: 2 };
+        let done = Frame::Done(Done {
+            req_id: 7,
+            reason: DoneReason::Error,
+            prompt_tokens: 8,
+            cached_tokens: 0,
+            completion_tokens: 1,
+            queue_us: 0,
+            prefill_us: 0,
+            decode_us: 0,
+            error: "err".into(),
+            stats: Some(stats),
+        });
+        let mut b = done.encode();
+        assert_eq!(&b[..4], &83u32.to_le_bytes()); // 56 + 3 + 24
+        assert_eq!(&b[8 + 52..8 + 59], b"\x18\0\0\0err");
+        let trailer = &b[8 + 59..];
+        assert_eq!(&trailer[..8], &stats.prefill_wait_us.to_le_bytes());
+        assert_eq!(&trailer[8..16], &stats.decode_paused_us.to_le_bytes());
+        assert_eq!(&trailer[16..20], &stats.chunks.to_le_bytes());
+        assert_eq!(&trailer[20..], &stats.tail_pairs.to_le_bytes());
+        assert_eq!(Frame::decode(T_DONE, &b[8..], |_| 0).unwrap(), done);
+        assert!(Frame::decode(T_DONE, &b[8..b.len() - 1], |_| 0).is_err());
+        b[8 + 52] = 23;
+        assert!(Frame::decode(T_DONE, &b[8..], |_| 0).is_err());
+        b[8 + 52] = 0;
+        assert!(Frame::decode(T_DONE, &b[8..], |_| 0).is_err());
     }
 }
