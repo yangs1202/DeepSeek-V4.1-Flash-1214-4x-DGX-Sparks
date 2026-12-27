@@ -2631,7 +2631,14 @@ class Server {
     if (ctl) m_.set_ctl(0);
     const double dec_dt = now_s() - t_dec;
     f.dec_s += dec_dt;
-    if (e.vsteps > 0 && dec_dt > 0) update_weave_step_ms(1, 1e3 * dec_dt / e.vsteps);
+    const bool planned_pause = e.why == kEndPause && !pause;
+    if (e.vsteps > 0 && dec_dt > 0) {
+      // A single-row copy restart consumes time but is not a verification.
+      // Count gated launches only when the entire planned slice ran.
+      const bool full_copy = model::kRanks == 4 && planned_pause && !cancel && c.max_steps > 0 &&
+                             e.gate_n == c.max_steps && e.gate_n > e.vsteps && CopyKnobs::get().resume && m_.spec_copy();
+      update_weave_step_ms(1, 1e3 * dec_dt / (full_copy ? e.gate_n : e.vsteps));
+    }
     f.decoded += e.sampled;
     f.spec_tok = e.spec_tok, f.spec_ms = e.spec_ms;
     add(f.de, e);
@@ -2642,7 +2649,6 @@ class Server {
       S->hist.insert(S->hist.end(), samples.begin(), samples.begin() + std::max(0, e.fed - 1));
     }
     // a pause's last token may be a stop id (the control word ends the loop before it checks them)
-    const bool planned_pause = e.why == kEndPause && !pause;
     if (planned_pause) pause = woven = true;
     const uint32_t why = e.why == kEndNumerical                              ? fe::kError
                          : cancel || e.why == kEndCancel                     ? fe::kCancelled
