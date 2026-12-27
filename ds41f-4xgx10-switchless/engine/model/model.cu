@@ -2179,7 +2179,8 @@ RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows) {
                       (uint32_t(pf_attn64) << 23) | (uint32_t(pf_sum4_fuse) << 24) |
                       (uint32_t(pf_ab_wob3) << 25) | (uint32_t(pf_ab_wo) << 26) |
                       (uint32_t(pf_ab_ragged()) << 27) | (uint32_t(tp4_pf_m16()) << 28) |
-                      (uint32_t(pf_scratch() != 0) << 29) | (uint32_t(pf_swa_cover()) << 30);
+                      (uint32_t(pf_scratch() != 0) << 29) | (uint32_t(pf_swa_cover()) << 30) |
+                      (uint32_t(pf_engram_yield()) << 31);
   const uint32_t ag_cap =
       getenv("DSGB10_AG_PIECE") ? (uint32_t)strtoul(getenv("DSGB10_AG_PIECE"), nullptr, 10) : (2u << 20);
   const uint32_t piece = std::min<uint32_t>(channel_cap, ag_cap ? ag_cap : channel_cap) & ~63u;
@@ -2212,6 +2213,13 @@ int pf_scratch() {
     return v;
   }();
   return m;
+}
+
+bool pf_engram_yield() {
+  if constexpr (kRanks != 4) return false;
+  static const char* const v = getenv("DSGB10_PF_ENGRAM_YIELD");
+  static const bool on = v && strcmp(v, "1") == 0;
+  return on;
 }
 
 uint32_t Model::post_bind_flags() const {
