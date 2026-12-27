@@ -35,9 +35,18 @@ constexpr bool keep_snap(int s, int E, int every, int anchor) {
 // The sliced and unsliced commands have the same bounded, ordered snapshot list.
 template <std::size_t N>
 int prefill_snaps(int32_t (&out)[N], int pos, int rows, int n, int every, bool thin, int anchor) {
-  int count = 0;
-  for (int sn = (pos / every + 1) * every; sn <= pos + rows && count < (int)N; sn += every)
-    if (sn >= 128 && (!thin || keep_snap(sn, n, every, anchor))) out[count++] = sn;
+  int count = 0, extra = -1;
+  for (int sn = (pos / every + 1) * every; sn <= pos + rows && count < (int)N; sn += every) {
+    if (sn < kReplay) continue;
+    if (!thin || keep_snap(sn, n, every, -1)) out[count++] = sn;
+    else if (sn == anchor) extra = count;
+  }
+  // Never displace a regular window, especially the one at the prompt end.
+  if (extra >= 0 && count < (int)N) {
+    for (int i = count; i > extra; --i) out[i] = out[i - 1];
+    out[extra] = anchor;
+    ++count;
+  }
   return count;
 }
 

@@ -47,6 +47,12 @@ int main() {
   int32_t out[16];
   if (prefill_snaps(out, 0, a, n, every, true, a) != 3 || out[2] != a) return 1;  // cold fork
   if (prefill_snaps(out, 0, n, n, every, false, a) != 16 || out[15] != 16 * every) return 1;
+  // A paired chunk can fill the command without the optional window.
+  int32_t baseline[16];
+  if (prefill_snaps(baseline, 0, n, n, every, true, -1) != 16 || baseline[15] != n) return 1;
+  if (prefill_snaps(out, 0, n, n, every, true, a) != 16) return 1;
+  for (int i = 0; i < 16; ++i)
+    if (out[i] != baseline[i]) return 1;
   const int off = replay(false), on = replay(true);
   std::printf("prefix recompute off=%d on=%d\n", off, on);
   return off != 10398 || on != 4254;
