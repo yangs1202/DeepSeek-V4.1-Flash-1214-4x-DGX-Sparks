@@ -1198,6 +1198,8 @@ impl Gen {
     }
 
     fn finish_session(&mut self) {
+        // A concurrent planner must not see the old prefix while we build the new history.
+        let mut sessions = self.app.sessions.lock().unwrap();
         let mut finished = FinishedSession::new(
             std::mem::take(&mut self.prompt_text),
             std::mem::take(&mut self.prompt_ids),
@@ -1205,7 +1207,8 @@ impl Gen {
             &self.ids,
             &self.app.tok,
         );
-        let evicted = self.app.sessions.lock().unwrap().finish_prepared(self.session_id, &mut finished);
+        let evicted = sessions.finish_prepared(self.session_id, &mut finished);
+        drop(sessions);
         drop(finished);
         for s in evicted {
             self.app.engine.release(s);

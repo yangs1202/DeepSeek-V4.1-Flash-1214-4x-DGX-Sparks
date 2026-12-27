@@ -40,7 +40,7 @@ struct Session {
     t_used: u64,
 }
 
-/// Build the next history while the session is still busy, before locking the table.
+/// Own the new history, then the replaced buffers until the caller releases the lock.
 pub(crate) struct FinishedSession {
     text: String,
     ids: Vec<u32>,
@@ -1104,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_history_keeps_the_old_prefix_until_commit() {
+    fn a_fork_before_finish_uses_the_previous_prefix() {
         let tok = byte_tokenizer();
         let mut t = SessionTable::new(8, 1 << 20);
         let text = "a".repeat(256);
@@ -1115,10 +1115,10 @@ mod tests {
 
         let (next, _) = t.plan_ids(ids.clone());
         assert_eq!(next.session_id, id);
-        let mut finished = FinishedSession::new(text.clone(), next.ids, vec![], &tok.encode("한글"), &tok);
         let (fork, _) = t.plan_ids(ids.clone());
         assert_eq!((fork.base_session_id, fork.reused), (id, ids.len()));
         assert!(t.sessions[&id].busy);
+        let mut finished = FinishedSession::new(text.clone(), next.ids, vec![], &tok.encode("한글"), &tok);
         assert!(t.finish_prepared(id, &mut finished).is_empty());
         assert_eq!(finished.ids, ids);
         let s = &t.sessions[&id];
@@ -1135,6 +1135,39 @@ mod tests {
         t.abandon(id);
         assert!(t.finish_prepared(id, &mut invalid).is_empty());
         assert_eq!(t.len(), 0);
+    }
+
+    #[test]
+    fn a_pending_image_fork_keeps_its_parent_pinned_after_finish() {
+        let tok = byte_tokenizer();
+        let mut t = SessionTable::new(1, 1 << 20);
+        let text = format!("{}{}", "a".repeat(80), crate::encoding::IMAGE_PLACEHOLDER);
+        let (ids, spans) = with_images(&tok, &text, &[7], &[11]);
+        let (first, _) = t.plan_images(&text, &tok, &spans, &ids);
+        let id = first.session_id;
+        t.finish_images(id, &text, &ids, &spans, &[], &tok);
+
+        let (retry, _) = t.plan_images(&text, &tok, &spans, &ids);
+        assert_eq!(retry.session_id, id);
+        let (other, changed) = with_images(&tok, &text, &[7], &[12]);
+        let (fork, _) = t.plan_images(&text, &tok, &changed, &other);
+        assert_eq!((fork.base_session_id, fork.reused), (id, spans[0].0 as usize));
+        assert_eq!(fork.ids, other);
+        let mut finished = FinishedSession::new(text.clone(), retry.ids, spans.clone(), &tok.encode("ok"), &tok);
+        assert!(t.finish_prepared(id, &mut finished).is_empty());
+
+        // A different request adds pressure after the parent is idle but before fork submission.
+        let (unrelated, released) = t.plan_ids(tok.encode(&"b".repeat(80)));
+        assert!(released.is_empty());
+        assert_eq!(t.sessions[&id].text, format!("{text}ok"));
+        assert_eq!(t.sessions[&id].spans, spans);
+        t.unplan(unrelated.session_id);
+        t.unplan(fork.session_id);
+        assert!(t.unpin_fork(id).is_empty());
+        assert!(t.fork_pins.is_empty());
+        assert_eq!(t.len(), 1);
+        let (next, _) = t.plan_images(&text, &tok, &spans, &ids);
+        assert_eq!((next.session_id, next.reused), (id, ids.len()));
     }
 
     /// A client re-encodes an image it already sent (a screenshot recompressed as the history grows):

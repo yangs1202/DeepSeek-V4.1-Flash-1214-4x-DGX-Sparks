@@ -25,7 +25,7 @@ upstream 대비 수정한 것:
 |---|---|---|
 | `f114ab4` | `ds41f-4xgx10-switchless/frontend/src/encoding.rs`, `server.rs` | 모델이 tool call 한 건 안에서 같은 parameter 이름을 두 번 쓰면 호출 전체를 버리고 DSML 태그가 본문(content)으로 새던 문제. 호출은 유지하고 마지막 값을 쓴다. |
 | `c7ad0db` | `ds41f-4xgx10-switchless/frontend/src/session.rs` | 클라이언트가 이미 보낸 이미지를 다시 인코딩해 보내면(스크린샷 재압축 등) 그 세션의 prefix를 전혀 재사용하지 못하고 전체를 cold prefill하던 문제. 달라진 첫 이미지 직전까지는 재사용한다. |
-| `perf(frontend): prepare session history before locking the table` | `ds41f-4xgx10-switchless/frontend/src/session.rs`, `server.rs` | 요청이 끝나거나 연결이 끊기면 프롬프트 버퍼를 넘겨 세션 기록을 미리 준비한다. 잠금 안에서 기록을 교체하고 이전 버퍼는 잠금을 푼 뒤 해제한다. |
+| `perf(frontend): reuse prompt buffers when finishing sessions` | `ds41f-4xgx10-switchless/frontend/src/session.rs`, `server.rs` | 요청이 끝나거나 연결이 끊기면 프롬프트 버퍼를 세션 기록에 재사용한다. 기존처럼 잠금 안에서 기록을 갱신하고 이전 버퍼는 잠금을 푼 뒤 해제한다. |
 | `perf(frontend): find the last user once per render` | `ds41f-4xgx10-switchless/frontend/src/encoding.rs` | tool 호출이 길게 이어질 때 메시지마다 마지막 사용자 위치를 다시 찾던 문제. 렌더링 직전에 최종 메시지 배열에서 한 번만 찾는다. |
 | `perf(frontend): batch BPE merges for repeated bytes` | `ds41f-4xgx10-switchless/frontend/src/tokenizer/mod.rs` | 같은 바이트가 길게 반복되는 조각에서 병합 순서가 보장되는 쌍을 한꺼번에 처리해 CPU 토큰화 시간을 줄인다. |
 | `perf(engine): stop copy index walks at the best possible match` | `ds41f-4xgx10-switchless/engine/server/copy.h` | 반복 입력에서 최대 길이를 찾고 `near` 기준으로 더 나은 동률 후보도 없으면 복사 후보 탐색을 끝낸다. |
