@@ -23,6 +23,7 @@ upstream 대비 수정한 것:
 
 | 커밋 | 파일 | 내용 |
 |---|---|---|
+| `perf(engine): budget extra solo decode steps during mixed TP4 prefill` | `ds41f-4xgx10-switchless/engine/server/serve.cpp`, `weave.h` | 단독 디코드가 프리필과 번갈아 실행될 때 시간 여유가 있는 차례에만 한 스텝을 추가한다. 반복 프리필 사이에도 디코드별 추가 시간 한도를 유지한다. [옵션과 검증](ds41f-4xgx10-switchless/docs/fair-weave.md) 참고. 기본값은 꺼짐이다. |
 | `fix(engine): report wide copy step timings and parse extended draft logs` | `ds41f-4xgx10-switchless/engine/server/serve.cpp`, `tools/stack4/stepms.py`, `bench/editbench.py`, `bench/multistream.py` | 단독 디코드에서 이미 측정한 8행 초과 복사 검증 단계의 GPU 시간도 출력한다. 기본 계측은 루프의 초기 단계와 마지막 단계를 제외한다. 분석 도구가 기존 로그와 6개 이상 후보 통계를 포함하는 확장 로그를 모두 읽도록 한다. 한 단계로 계획한 배치에서 재개 행 수 제한 전후를 기록하고, 한 단계 실행 시간과 여러 단계 사이의 간격을 나눠 집계한다. |
 | `perf(engine): budget mixed CED chunks and age waiting reads` | `ds41f-4xgx10-switchless/engine/server/serve.cpp`, `weave.h` | TP4에서 디코드 시간 예산으로 CED 청크 크기를 조절하고 오래 기다린 프리필에 우선권을 준다. 기본값은 꺼짐이다. [동작과 검증 방법](ds41f-4xgx10-switchless/docs/fair-weave.md) 참고. |
 | `perf(engine): cover TP4 SWA windows within the gather segment budget` | `engine/model/prefill.h`, `prefill.cu`, `model.cu` | TP4 프리필에서 SWA 전송 구간 수가 한도를 넘으면 가장 가까운 구간부터 합친다. `ENGINE_EXTRA_ARGS`에 `--setenv DSGB10_PF_SWA_COVER=1`을 추가하면 켜진다(기본 꺼짐). 7,124행 예제에서 rank별 KV 전송이 1,784행에서 1,240행으로 줄었다. 4대의 실제 처리 시간은 미검증이다. |
