@@ -1,5 +1,9 @@
 // The many-row path (prefill.cu): buffers for chunks of up to `cap` rows, made on the first prefill.
 #pragma once
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+
 #include "model/impl.h"
 #include "model/v17_flags.h"
 
@@ -19,38 +23,72 @@ inline uint8_t* snap_sc(uint8_t* b, int L) { return b + kLayers * kSnapKv + L * 
 // rows past M are padding.
 inline int q_rows(int M) { return ((M + kRanks - 1) / kRanks + 7) & ~7; }
 
+inline bool pf_swa_cover() {
+  if constexpr (kRanks != 4) return false;
+  static const char* const v = std::getenv("DSGB10_PF_SWA_COVER");
+  static const bool on = v && std::strcmp(v, "1") == 0;
+  return on;
+}
+
 // In TOA, queries read this owner's keys and at most kWindow-1 preceding rows.
 // Replicate each owner's tail for those reads and the full ring writeback.
 // Replicate interior snapshot windows at the same offsets in every owner.
 struct SwaGather {
   struct Span { int lo, hi; };
-  Span spans[comm::kMaxAgSegs / 2] = {};
+  static constexpr int kMaxSpans = comm::kMaxAgSegs / 2;
+  Span spans[kMaxSpans] = {};
   int count = 0;  // zero selects the ordinary full gather
+  bool cover = false;
 
-  static SwaGather plan(int a, int M, int Q, const std::vector<int>& snap_pos, bool allow_ragged = false) {
+  // Disjoint windows: closing a gap costs exactly its width and leaves all other gaps unchanged.
+  static int fit(Span* s, int n, int limit, int Q) {
+    if (limit < 1) return 0;
+    if (n > limit) std::sort(s, s + n, [](Span x, Span y) { return x.lo < y.lo; });
+    while (n > limit) {
+      int j = 1;
+      for (int i = 2; i < n; ++i)
+        if (s[i].lo - s[i - 1].hi < s[j].lo - s[j - 1].hi) j = i;
+      s[j - 1].hi = s[j].hi;
+      for (int i = j + 1; i < n; ++i) s[i - 1] = s[i];
+      --n;
+    }
+    return n == 1 && s[0].hi - s[0].lo == Q ? 0 : n;
+  }
+
+  static SwaGather plan(int a, int M, int Q, const std::vector<int>& snap_pos, bool allow_ragged = false,
+                        bool cover = false) {
     static_assert(attn::kRing >= attn::kWindow && attn::kRing >= kSnapRows);
     SwaGather g;
     if (Q <= attn::kRing || M > kRanks * Q) return g;
     if (!allow_ragged && M != kRanks * Q) return g;
     const int n_last = M - (kRanks - 1) * Q;
     if (n_last < attn::kRing) return g;
-    g.spans[g.count++] = {n_last - attn::kRing, Q};
+    g.cover = kRanks == 4 && cover;
+    // Form the exact union before filling any gaps (server/cmd.h: at most 16 snapshots).
+    constexpr int kWindows = 1 + 16;
+    Span pending[kWindows];
+    Span* spans = g.cover ? pending : g.spans;
+    spans[g.count++] = {n_last - attn::kRing, Q};
     for (int pos : snap_pos) {
       // A window crossing an owner boundary already has its prefix in the
       // preceding tail (or the previous chunk's ring for owner zero).
       const int end = (pos - a - 1) % Q + 1;
       Span s{std::max(0, end - kSnapRows), end};
       for (int i = 0; i < g.count;) {
-        const Span t = g.spans[i];
+        const Span t = spans[i];
         if (t.hi < s.lo || t.lo > s.hi) {
           ++i;
           continue;
         }
         s = {std::min(s.lo, t.lo), std::max(s.hi, t.hi)};
-        g.spans[i] = g.spans[--g.count];
+        spans[i] = spans[--g.count];
       }
-      if (g.count == comm::kMaxAgSegs / 2 || s.hi - s.lo == Q) return {};
-      g.spans[g.count++] = s;
+      if (g.count == (g.cover ? kWindows : kMaxSpans) || s.hi - s.lo == Q) return {};
+      spans[g.count++] = s;
+    }
+    if (g.cover) {
+      if (g.count > kMaxSpans) g.count = fit(pending, g.count, kMaxSpans, Q);
+      std::copy_n(pending, g.count, g.spans);
     }
     return g;
   }
@@ -58,10 +96,18 @@ struct SwaGather {
   // Each span contributes one code and one scale segment. Keep both in place
   // with the original Q-row pitch, including when the gather spans pieces.
   int segments(comm::AgSeg* dst, int available, uint8_t* kv, uint8_t* sc, int r0, int Q) const {
-    if (2 * count > available) return 0;
+    Span local[kMaxSpans];
+    const Span* chosen = spans;
+    int len = count;
+    if (2 * count > available) {
+      if (!cover || available < 2) return 0;
+      std::copy_n(spans, count, local);
+      len = fit(local, count, available / 2, Q);
+      chosen = local;
+    }
     int n = 0;
-    for (int i = 0; i < count; ++i) {
-      const Span s = spans[i];
+    for (int i = 0; i < len; ++i) {
+      const Span s = chosen[i];
       auto add = [&](uint8_t* buf, size_t row) {
         dst[n++] = {buf + (r0 + s.lo) * row, buf + s.lo * row, (s.hi - s.lo) * row, Q * row};
       };

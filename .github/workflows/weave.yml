@@ -6,6 +6,11 @@ on:
       - 'ds41f-4xgx10-switchless/engine/server/weave.h'
       - 'ds41f-4xgx10-switchless/engine/server/serve.cpp'
       - 'ds41f-4xgx10-switchless/engine/server/tests/weave_model.cpp'
+      - 'ds41f-4xgx10-switchless/engine/model/prefill.h'
+      - 'ds41f-4xgx10-switchless/engine/model/prefill.cu'
+      - 'ds41f-4xgx10-switchless/engine/model/model.cu'
+      - 'ds41f-4xgx10-switchless/engine/model/tests/swa_cover_test.py'
+      - 'ds41f-4xgx10-switchless/engine/comm/collectives.h'
       - 'ds41f-4xgx10-switchless/bench/editbench.py'
       - 'ds41f-4xgx10-switchless/bench/multistream.py'
       - 'ds41f-4xgx10-switchless/bench/test_step_logs.py'
@@ -30,3 +35,5 @@ jobs:
         run: |
           g++ -std=c++17 -O2 -I. server/tests/weave_model.cpp -o "$RUNNER_TEMP/weave_model"
           "$RUNNER_TEMP/weave_model"
+      - name: Check TP4 and TP8 prefill gather coverage
+        run: python3 ds41f-4xgx10-switchless/engine/model/tests/swa_cover_test.py
