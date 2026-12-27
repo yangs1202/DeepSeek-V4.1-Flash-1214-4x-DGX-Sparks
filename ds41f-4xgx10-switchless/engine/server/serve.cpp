@@ -1844,8 +1844,37 @@ class Server {
   // Match the single-step speculative decoder. Without a measured cost and
   // a token timestamp for every live flight, keep the original boundary.
   int tail_end(int normal, double oldest, bool aged) const {
-    if (!owner_.pair_us || rot_.empty() || rot_.size() > 2 || !m_.spec()) return normal;
+    if (!owner_.pair_us || rot_.empty() || rot_.size() > 4 || !m_.spec()) return normal;
     const int bs = (int)rot_.size();
+    if (bs > 2) {
+      static const bool on = std::getenv("DSGB10_PF_FAIR_BATCH") &&
+                             std::strcmp(std::getenv("DSGB10_PF_FAIR_BATCH"), "1") == 0;
+      if (!on || !aged || !fair_weave() || !o_.spec ||
+          bs > m_.spec_batch_entries() || bs > m_.spec_batch_rows() / 2) return normal;
+      // Reserve the whole first step before decode_batch clips continuations.
+      // A flight that cannot run in place changes the batch and invalidates its EMA.
+      const double now = now_s();
+      int rows = 0;
+      for (const Flight& f : rot_) {
+        if (!(f.last_token_enqueue_s > 0 && f.last_token_enqueue_s <= now)) return normal;
+        const auto it = sess_.find(f.rq.h.session_id);
+        if (it == sess_.end()) return normal;
+        const int slot = it->second.slot;
+        if (slot < 0 || (size_t)slot >= slot_.size() || slot_[slot] != f.rq.h.session_id ||
+            !fits(slot, need_clamped(f.rq))) return normal;
+        const int next = std::max(1, f.next_rows);
+        if (next > 16 - rows) return normal;
+        rows += next;
+      }
+      const uint32_t budget = pf_target_us() > pf_guard_us() ? pf_target_us() - pf_guard_us() : 0;
+      const double age = 1e6 * (now - oldest);
+      const double step = std::ceil(1e3 * weave_step_ms_first_[bs]);
+      if (!(step > 0 && step <= budget && age >= 0 && age < budget)) return normal;
+      const uint32_t tail = model::batch_tail_us(bs, model::ops::spec_body(rows) + 1);
+      return weave::fair_batch_slice_end(owner_.next_layer, owner_.rows, owner_.end_layer, kEngramNoYieldMask,
+                                         bs, rows, budget, (uint32_t)std::ceil(age), (uint32_t)step,
+                                         tail, owner_.pair_us, aged);
+    }
     if (bs == 2 && (m_.spec_batch_rows() < 4 || m_.spec_batch_entries() < 2)) return normal;
     for (const Flight& d : rot_)
       if (d.last_token_enqueue_s <= 0) return normal;

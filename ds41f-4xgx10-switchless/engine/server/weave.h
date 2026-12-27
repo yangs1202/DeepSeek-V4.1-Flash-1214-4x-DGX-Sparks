@@ -61,6 +61,20 @@ constexpr int tail_slice_end(int begin, int rows, int end_layer, uint64_t no_yie
   return second == first + 1 ? second : first;
 }
 
+// For an aged CED read with three or four live decoders, leave the final
+// layer separate. Charge 4 ms plus 125% of the slowest measured pair.
+constexpr int fair_batch_slice_end(int begin, int rows, int end_layer, uint64_t no_yield_mask,
+                                   int bs, int decode_rows, uint32_t budget_us, uint32_t age_us,
+                                   uint32_t step_us, uint32_t tail_us, uint32_t pair_us, bool aged) {
+  const uint64_t guarded = 4000 + (uint64_t(pair_us) * 5 + 3) / 4;
+  if (!aged || bs < 3 || bs > 4 || decode_rows < bs || decode_rows > 16 ||
+      rows < 2049 || rows > 2816 || end_layer != 20 || begin > 17 ||
+      !step_us || !tail_us || !pair_us || guarded > budget_us)
+    return slice_end(true, false, begin, rows, end_layer, no_yield_mask);
+  return tail_slice_end(begin, rows, end_layer, no_yield_mask, budget_us, age_us,
+                        std::max(step_us, tail_us), (uint32_t)guarded);
+}
+
 constexpr uint64_t kWaitedEvery = 4;  // every fourth chunk is the longest-waiting read's
 
 // TP4 mixed CED only. Reserve a decode step and the guard before spending
