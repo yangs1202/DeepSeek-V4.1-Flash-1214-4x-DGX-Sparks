@@ -384,7 +384,101 @@ static bool tail_slices() {
          tail_slice_end(19, 2500, 20, kMask, 100, 0, 40, 50) == 20;
 }
 
+static bool fair_turns() {
+  using namespace srv::weave;
+  const FairBudget single{96000, 6000, 0, 26000}, batch{96000, 6000, 0, 38000};
+  if (single.rows(7680, 8) != 7680 || batch.rows(7680, 8) != 6400 ||
+      batch.rows(512, 8) != 512 || batch.rows(7680, 10) != 5120) return false;
+  const FairBudget late{96000, 6000, 40000, 38000};
+  if (!late.decode_first(false, 7680, 8) || late.decode_first(true, 7680, 8) ||
+      late.decode_first(false, 128, 8) || late.rows(7680, 8) != 2048) return false;
+  const FairBudget impossible{30000, UINT32_MAX, UINT32_MAX, 38000};
+  if (impossible.slack_us() || impossible.decode_first(true, 7680, UINT32_MAX)) return false;
+
+  // Keep the original every-fourth FIFO and short odd turns. Even with
+  // new short arrivals the aged long read can advance on the second turn.
+  struct Read : Entry { double t_chunk; };
+  std::vector<Read> q(3);
+  Sched s;
+  s.decode_due = true;
+  s.after_run(true, false);
+  if (!s.decode_due) return false;
+  s.after_run(true, true);
+  if (s.decode_due) return false;
+  for (auto& r : q) s.admit(r);
+  q[0].n = 30000; q[0].t_chunk = 1.0;
+  q[1].n = 40000; q[1].t_chunk = 0.5;
+  q[2].n = 300; q[2].t_chunk = 1.2;
+  auto b = q.begin(), e = q.end();
+  if (aged_read(b, e, 2, 0.49) != e || aged_read(b, e, 2, 0.5) != b + 1) return false;
+  for (int turn = 1; turn <= 4; ++turn) {
+    const auto aged = aged_read(b, e, turn, 1.0);
+    if ((aged != e) != (turn == 2)) return false;
+    auto it = aged == e ? s.chunk_to(b, e, 128) : s.assign(b, e, aged, 128);
+    if (it != b + (turn % 2 ? 2 : turn == 2 ? 1 : 0) ||
+        it->picked != uint64_t(turn) || !s.decode_due) return false;
+    it->pos += 128;
+    it->t_chunk = 1.3;
+    s.after_run(true, true);
+    if (s.decode_due) return false;
+  }
+  // Changing caps between pieces must never strand a short CED replay.
+  for (int n = 128; n < 33000; ++n) {
+    Entry r;
+    r.ced = true;
+    r.n = n;
+    Last pf;
+    for (int i = 0; r.pos < n; ++i) {
+      const int cap = (i % 2 ? late : batch).rows(7680, 8);
+      const auto p = piece(r, pf, ced_chunk_rows(n - r.pos, cap, 128), 128);
+      if (p.rows < 128 || p.rows > cap || p.more || p.last != (r.pos + p.rows == n)) return false;
+      r.pos += p.rows;
+    }
+  }
+  constexpr uint64_t mask = (1ull << 1) | (1ull << 14);
+  return tail_slice_end(2, 6400, 20, mask, 90000, 0, 38000, 52000, true) == 4 &&
+         tail_slice_end(2, 6400, 20, mask, 90000, 1, 38000, 52000, true) == 3 &&
+         tail_slice_end(12, 6400, 20, mask, 90000, 0, 38000, 52000, true) == 13;
+}
+
+// Deterministic policy comparison, not a GPU benchmark. Two decoders
+// stay runnable. Assume 4 us per row/layer and one 38 ms step per yield.
+static bool fair_replay() {
+  using namespace srv::weave;
+  constexpr uint64_t mask = (1ull << 1) | (1ull << 14);
+  const FairBudget budget{96000, 6000, 0, 38000};
+  int baseline = 0;
+  for (bool fair : {false, true}) {
+    int turns = 0, peak = 0, chunks = 0, misses = 0;
+    for (int rem = 146847; rem > 0; ++chunks) {
+      const int cap = fair ? budget.rows(7680, 8) : 7680;
+      const int rows = std::min(rem, ced_chunk_rows(rem, cap, 128));
+      const int before = turns;
+      for (int l = 0; l < 20;) {
+        const bool aged = fair && (turns - before) * 38000 >= 192000;
+        const bool tail = rem == rows && chunks && tail_rows(rows);
+        const int end = l && (aged || tail)
+            ? tail_slice_end(l, rows, 20, mask, 90000, 0, 38000, rows * 8, aged)
+            : slice_end(true, false, l, rows, 20, mask);
+        if (end <= l || end > 20 || ((mask >> end) & 1u)) return false;
+        const int gap = (end - l) * rows * 4 + 38000;
+        peak = std::max(peak, gap);
+        if (gap > 96000) ++misses;
+        ++turns;
+        l = end;
+      }
+      rem -= rows;
+    }
+    std::printf("synthetic fair=%d chunks=%d turns=%d peak_us=%d encoder_wait_us=%d misses=%d\n",
+                int(fair), chunks, turns, peak, turns * 38000, misses);
+    if (!fair) baseline = turns;
+    else if (turns >= baseline || peak > 90000) return false;
+  }
+  return true;
+}
+
 int main() {
+  if (!fair_turns() || !fair_replay()) return std::printf("fair scheduling failed\n"), 1;
   if (!local_pair_rewind()) return std::printf("local_pair_rewind failed\n"), 1;
   if (!slice_boundaries()) return std::printf("slice_boundaries failed\n"), 1;
   if (!tail_slices()) return std::printf("tail_slices failed\n"), 1;

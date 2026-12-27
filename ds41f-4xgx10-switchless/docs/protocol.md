@@ -80,7 +80,7 @@ struct SchedulerStats {          // 24 bytes
   uint64_t prefill_wait_us;      // time between slices and chunks of the initial prefill
   uint64_t decode_paused_us;     // time waiting between decode runs, excluding resume work
   uint32_t chunks;               // completed chunks of the initial prefill
-  uint32_t tail_pairs;           // extra joins of two single-layer slices in the CED tail
+  uint32_t tail_pairs;           // extra single-layer joins in a CED tail or an aged fair-scheduled chunk
 };
 ```
 
