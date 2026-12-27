@@ -406,7 +406,7 @@ static bool fair_batch_slices() {
           if ((mask >> l) & 1u) continue;
           const int normal = slice_end(true, false, l, rows, 20, mask);
           const bool join = (bs == 3 || bs == 4) && r >= bs && r <= 16 &&
-                            rows > 2048 && rows <= 2816 && l >= 2 && l <= 17 && l != 12 && l != 13;
+                            rows > 2048 && rows <= 2816 && l >= 2 && l <= 11;
           const int end = fair_batch_slice_end(l, rows, 20, mask, bs, r, 90000, 2000, 40000, 44000, 32000, true);
           if (end != normal + int(join) || ((mask >> end) & 1u)) return false;
         }

@@ -1850,7 +1850,7 @@ class Server {
       static const bool on = std::getenv("DSGB10_PF_FAIR_BATCH") &&
                              std::strcmp(std::getenv("DSGB10_PF_FAIR_BATCH"), "1") == 0;
       if (!on || !aged || !fair_weave() || !o_.spec || owner_.rows <= 2048 || owner_.rows > 2816 ||
-          owner_.next_layer > 17 || normal != owner_.next_layer + 1 ||
+          !weave::fair_batch_start(owner_.next_layer) || normal != owner_.next_layer + 1 ||
           bs > m_.spec_batch_entries() || bs > m_.spec_batch_rows() / 2) return normal;
       // Reserve the whole first step before decode_batch clips continuations.
       // A flight that cannot run in place changes the batch and invalidates its EMA.
