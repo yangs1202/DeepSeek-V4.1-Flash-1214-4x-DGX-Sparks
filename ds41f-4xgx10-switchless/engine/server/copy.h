@@ -30,6 +30,7 @@
 //   DSGB10_COPY_DELTA=1    copy drafts: a request's prompt goes to the other ranks from the first token their history of
 //                          the slot does not hold already (at most 3 before the restart point, as without copy
 //                          drafts), with a hash of what is not sent; 0 (default): from position 0
+//   DSGB10_COPY_RESUME=1  keep validated drafts across planned solo pauses (TP4, SW=1, SHARED=0)
 //   DSGB10_COPY_SELF=1   also match this run's emitted tokens (default off)
 //   DSGB10_COPY_SAM=1    use suffix automata with three occurrence anchors (default off)
 //                         Both require COPY=1, COPY_SHARED=0, COPY_ROWS<=8, no relaxed acceptance.
@@ -47,7 +48,7 @@ namespace srv {
 struct CopyKnobs {
   int on = 0, rows = 16, shared = 16, match = 8, n0 = 15, reset = 0, mode = 0, enter = 16, exit = 24, log = 0, backoff = 1;
   int mintok = 0;
-  bool self = false, sam = false;
+  bool self = false, sam = false, resume = false;
   int sw = 0, delta = 0;  // copy drafts
   static int env(const char* k, int d) {
     const char* v = getenv(k);
@@ -72,6 +73,8 @@ struct CopyKnobs {
       c.backoff = env("DSGB10_COPY_BACKOFF", 1);
       c.mintok = std::max(0, env("DSGB10_COPY_MINTOK", 0));
       c.sw = env("DSGB10_COPY_SW", 0) > 0;
+      c.resume = c.on && c.sw && !c.shared && env("DSGB10_COPY_RESUME", 0) == 1 &&
+                 !getenv("DSGB10_RELAX") && !getenv("DSGB10_RELAX_P");
       c.delta = env("DSGB10_COPY_DELTA", 0) > 0;
       // Don't change the existing row budget. Only propose on the
       // row-independent 1..8 decode bodies (docs/copy.md).
@@ -84,6 +87,14 @@ struct CopyKnobs {
     return k;
   }
 };
+
+// The first row is the last real token. A malformed draft invalidates the whole continuation.
+inline int copy_resume_rows(const int32_t* tokens, int rows, int cap, int vocab) {
+  if (rows <= 1 || rows > cap) return 1;
+  for (int j = 1; j < rows; ++j)
+    if (tokens[j] < 0 || tokens[j] >= vocab) return 1;
+  return rows;
+}
 
 // Where every run of kGram tokens of a corpus last ended, chained to the earlier ends of the same hash.
 class CopyIndex {
@@ -326,6 +337,16 @@ struct CopySrc {
     }
   }
   bool ready(int min_match) const { return sp >= 0 && mlen >= (min_match << (CopyKnobs::get().backoff ? std::min(fails, 3) : 0)); }
+  // Keep the bonus token and stop before the first draft contradicted by
+  // the matched source. An exhausted source says nothing about later drafts.
+  int resume_rows(const int32_t* tokens, int rows) const {
+    if (sp < 0 || rows <= 1) return rows;
+    const auto& c = corpus(src)->c;
+    const int n = std::min(rows - 1, (int)c.size() - sp);
+    for (int i = 0; i < n && c[sp + i] >= 0; ++i)
+      if (tokens[i + 1] != c[sp + i]) return i + 1;
+    return rows;
+  }
   // the tokens predicted next, at most cap of them: how many
   int window(int32_t* out, int cap) const {
     if (sp < 0) return 0;
