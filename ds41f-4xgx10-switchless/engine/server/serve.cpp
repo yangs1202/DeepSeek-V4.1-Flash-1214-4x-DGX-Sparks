@@ -524,6 +524,8 @@ struct Plan {
 int lcp(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
   const size_t n = std::min(a.size(), b.size());
   size_t i = 0;
+  constexpr size_t block = 64;
+  while (n - i >= block && std::memcmp(a.data() + i, b.data() + i, block * sizeof(a[0])) == 0) i += block;
   while (i < n && a[i] == b[i]) ++i;
   return (int)i;
 }
