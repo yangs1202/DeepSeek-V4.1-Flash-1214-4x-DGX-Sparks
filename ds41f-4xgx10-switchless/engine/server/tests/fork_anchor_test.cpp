@@ -1,5 +1,6 @@
 // c++ -std=c++20 -O2 -I engine engine/server/tests/fork_anchor_test.cpp
 #include "server/snap.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <set>
@@ -33,8 +34,9 @@ int replay(bool on) {
     snaps.erase(snaps.upper_bound(q), snaps.end());
     for (int pos = q; pos < n; pos += 4096) {
       int32_t out[16];
-      const int count = prefill_snaps(out, pos, 4096, n, every, true, anchor);
+      const int count = prefill_snaps(out, pos, std::min(4096, n - pos), n, every, true, anchor);
       snaps.insert(out, out + count);
+      if (!snaps.empty() && *snaps.rbegin() > n) std::abort();
     }
     std::erase_if(snaps, [&](int sn) { return !keep_snap(sn, n, every, anchor); });
     for (int sn = every; sn <= n; sn += every)
