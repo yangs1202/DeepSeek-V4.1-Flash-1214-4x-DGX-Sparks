@@ -49,6 +49,7 @@
 #include "model/batch_cost.h"
 #include "server/serve.h"
 #include "server/copy.h"
+#include "server/snap.h"
 #include "server/weave.h"
 
 #include <poll.h>
@@ -438,6 +439,7 @@ struct Session {
   std::vector<fe::ImageSpan> img_spans;  // vision: image spans in hist (start, rows, hash) for exact prefix matching
   uint64_t used = 0;           // LRU clock
   int pe_snap = -1;            // the snapshot at its last prompt's end (when not a multiple of snap_every)
+  int anchor = -1;             // one periodic fork window, local to this session and server run
   int lo = 0, clo = 0, w = 0;  // the live state's exact ranges (the comment at the top)
   int end_lo = 0, end_clo = 0, end_w = 0;  // the end snapshot's
   // CED: the decoder layers' rings hold valid positions from dec_lo on (kNever: none), the end
@@ -503,22 +505,7 @@ struct SrvHeader {
   uint64_t body_bytes, body_hash;
 };
 
-constexpr int kReplay = 128;          // CED's decoder replay
 constexpr int kNever = 1 << 30;       // Session::dec_lo of rings that are valid nowhere
-
-// The window snapshots a session keeps, by their distance d from its history's end E: every one (each
-// `every` positions) while d < 8 * every; further back those at multiples of every * 2^k, k = 1, 2, ...
-// as d passes 8, 16, 32, ... times every. That is four per doubling of d: a restart d positions before
-// the end re-prefills at most d / 3 positions from the snapshot below it (at most a third of what the
-// client dropped), and a session holds O(log E) snapshots (28 at 250k positions, not 245). As E grows
-// the multiples coarsen, so a snapshot dropped once is never wanted again.
-bool keep_snap(int s, int E, int every) {
-  const int64_t d = (int64_t)E - s, dense = 8ll * every;
-  if (d < dense) return true;
-  int64_t g = 2ll * every;
-  for (int64_t lim = 2 * dense; d >= lim; lim *= 2) g *= 2;
-  return s % g == 0;
-}
 
 enum { kCold, kLive, kEnd, kSnap };
 const char* const kHow[] = {"cold", "live", "end", "snapshot"};
@@ -934,7 +921,7 @@ class Server {
   void thin(Session& s) {
     if (!o_.snap_thin) return;
     const int E = (int)s.hist.size();
-    auto gone = [&](int sn) { return sn != s.pe_snap && !keep_snap(sn, E, o_.snap_every); };
+    auto gone = [&](int sn) { return sn != s.pe_snap && !keep_snap(sn, E, o_.snap_every, s.anchor); };
     std::vector<StateOp> v;
     for (const int sn : m_.state_info(s.h).snaps)
       if (gone(sn)) v.push_back({kStDropSnap, s.h, sn, 0});
@@ -1585,6 +1572,7 @@ class Server {
                                       [q](const fe::ImageSpan& sp) { return (int)(sp.start + sp.rows) > q; }),
                        S->img_spans.end());
     if (S->pe_snap > q) S->pe_snap = -1;  // dropped
+    S->anchor = retained_anchor(S->anchor, q);
     // CED: S's encoder-only snapshots up to q (a fork's are src's), where its decoder rings are valid
     if (src && src != S) S->enc_snaps = src->enc_snaps;
     S->enc_snaps.erase(std::remove_if(S->enc_snaps.begin(), S->enc_snaps.end(), [q](int x) { return x > q; }),
@@ -1595,6 +1583,13 @@ class Server {
                                         : src->dec_lo;
     const bool ced = o_.ced && n - q >= kReplay;  // else an exact continuation
     if (ced) S->dec_lo = kNever;                  // until the replay has run
+    // A fork copies windows through q, never the parent's thinning exception. The
+    // child's own window may already be among those copies (including at q).
+    static const bool anchor_on = model::kRanks == 4 && std::getenv("DSGB10_FORK_ANCHOR") &&
+                                  std::strcmp(std::getenv("DSGB10_FORK_ANCHOR"), "1") == 0;
+    if (anchor_on && o_.snap_thin && ced && !resume && src && src != S && (h.flags & fe::kFlagKeep) &&
+        src->img_spans.empty() && f.rq.spans.empty())
+      S->anchor = fork_anchor(p, n, o_.snap_every, reuse_exact(), r.src_pf);
 
     // ---- the prompt's tokens (Engram hashes 3 positions back), with the state operations, in the slot
     {
@@ -2101,9 +2096,7 @@ class Server {
         owner_.next_layer = 0;
         owner_.end_layer = ced ? 20 : model::kLayers;
         owner_.pf_after = pf_copy;
-        for (int sn = (pos / o_.snap_every + 1) * o_.snap_every; sn <= pos + R; sn += o_.snap_every)
-          if (sn >= 128 && owner_.n_snaps < kMaxSnaps && (!o_.snap_thin || keep_snap(sn, n, o_.snap_every)))
-            owner_.snaps[owner_.n_snaps++] = sn;
+        owner_.n_snaps = prefill_snaps(owner_.snaps, pos, R, n, o_.snap_every, o_.snap_thin, S->anchor);
         r.t_chunk = now_s();
         return step_owner(r, false);
       }
@@ -2114,9 +2107,7 @@ class Server {
       c.rows = R;
       c.sp = f.sp;
       c.handle = S->h;
-      for (int sn = (pos / o_.snap_every + 1) * o_.snap_every; sn <= pos + R; sn += o_.snap_every)
-        if (sn >= 128 && c.n_snaps < kMaxSnaps && (!o_.snap_thin || keep_snap(sn, n, o_.snap_every)))
-          c.snaps[c.n_snaps++] = sn;  // none that the prompt's end would thin at once
+      c.n_snaps = prefill_snaps(c.snaps, pos, R, n, o_.snap_every, o_.snap_thin, S->anchor);
       {
         WatchdogGuard wd_guard(wd_);
         // WARM: a prompt's remainder keeps the prefill path. INTEG: except a prompt of at most --small-rows positions, which a

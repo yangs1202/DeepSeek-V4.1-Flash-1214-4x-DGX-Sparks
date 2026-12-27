@@ -23,6 +23,7 @@ upstream 대비 수정한 것:
 
 | 커밋 | 파일 | 내용 |
 |---|---|---|
+| `perf(engine): retain one periodic snapshot at TP4 CED forks` | `ds41f-4xgx10-switchless/engine/server/serve.cpp`, `snap.h`, `tests/fork_anchor_test.cpp`, `CMakeLists.txt` | TP4에서 `DSGB10_FORK_ANCHOR=1`로 켠다(기본 꺼짐). 텍스트 전용 CED fork의 새 세션에서 공통 prefix 끝 이하의 가장 가까운 정규 snapshot 한 개를 보존한다. 주기가 짝수이고 prefix 뒤에 128개 이상 남아야 하며 WARM 제한을 따른다. 보존 표시는 재시작 시 사라진다. CPU 합성 재생(주기 1,024, 입력 32,768, 공통 11,658, 연속 fork 3회)에서 prefix 재계산은 총 10,398개에서 4,254개로 줄었다. GPU 시간은 미측정이다. |
 | `perf(engine): budget mixed CED chunks and age waiting reads` | `ds41f-4xgx10-switchless/engine/server/serve.cpp`, `weave.h` | TP4에서 디코드 시간 예산으로 CED 청크 크기를 조절하고 오래 기다린 프리필에 우선권을 준다. 기본값은 꺼짐이다. [동작과 검증 방법](ds41f-4xgx10-switchless/docs/fair-weave.md) 참고. |
 | `feat(frontend): trace generation and scheduler timings with OpenTelemetry` | `ds41f-4xgx10-switchless/frontend/src/telemetry.rs`, `engine/server/serve.cpp`, [프로토콜](ds41f-4xgx10-switchless/docs/protocol.md) | OpenAI·Anthropic 생성 요청의 대기 시간과 디코드 통계를 선택적으로 수집한다. 기본값은 꺼짐이다. [OTel 운영 설정](ds41f-4xgx10-switchless/docs/tracing.md) 참고. |
 | `f114ab4` | `ds41f-4xgx10-switchless/frontend/src/encoding.rs`, `server.rs` | 모델이 tool call 한 건 안에서 같은 parameter 이름을 두 번 쓰면 호출 전체를 버리고 DSML 태그가 본문(content)으로 새던 문제. 호출은 유지하고 마지막 값을 쓴다. |
