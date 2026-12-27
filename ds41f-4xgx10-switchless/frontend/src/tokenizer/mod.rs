@@ -389,7 +389,20 @@ impl Tokenizer {
         let Some(spans) = &prompt.special_spans else {
             return self.encode_parallel(&prompt.text, threads);
         };
-        let text = prompt.text.as_str();
+        self.encode_controlled(&prompt.text, spans, threads)
+    }
+
+    pub(crate) fn encode_continuation(
+        &self, text: &str, spans: &[(usize, usize)], prefix: Option<(usize, Vec<u32>)>, threads: usize,
+    ) -> Vec<u32> {
+        let Some((count, mut ids)) = prefix else { return self.encode_controlled(text, spans, threads) };
+        let cut = spans[count - 1].1;
+        let tail: Vec<_> = spans[count..].iter().map(|&(a, b)| (a - cut, b - cut)).collect();
+        ids.extend(self.encode_controlled(&text[cut..], &tail, threads));
+        ids
+    }
+
+    fn encode_controlled(&self, text: &str, spans: &[(usize, usize)], threads: usize) -> Vec<u32> {
         let cuts = prompt_cuts(text.len(), spans, threads);
         if cuts.is_empty() {
             return self.encode_spans(text, spans, 0, threads, CACHE_MAX);
@@ -759,8 +772,12 @@ mod prompt_tests {
     use super::*;
     use crate::encoding::{EncodedPrompt, USER_SP};
 
+    // The contention test makes assertions about the process-wide worker count.
+    static WORKER_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn prompt_cuts_respect_thread_and_plain_slice_limits() {
+        let _guard = WORKER_TEST.lock().unwrap();
         let spans: Vec<_> = (0..16).map(|index| (index * CHUNK, index * CHUNK + 1)).collect();
         for threads in [0, 1, 2, 3, 8, 32, usize::MAX] {
             let cuts = prompt_cuts(16 * CHUNK, &spans, threads);
@@ -786,6 +803,29 @@ mod prompt_tests {
             "model": {"type": "BPE", "vocab": vocab, "merges": ["a b"]},
             "added_tokens": [{"id": 257, "content": USER_SP, "special": true, "normalized": false}]
         }).to_string()).unwrap()
+    }
+
+    #[test]
+    fn continuation_matches_full_bpe_across_parallel_control_spans() {
+        let _guard = WORKER_TEST.lock().unwrap();
+        let tok = prompt_tokenizer();
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        for _ in 0..8 {
+            text.push_str(&"ab ab\n".repeat(12_000));
+            text.push_str(USER_SP); // literal
+            let start = text.len();
+            text.push_str(USER_SP);
+            spans.push((start, text.len()));
+        }
+        let cut = spans[1].1;
+        let prefix = tok.encode_prompt(&EncodedPrompt {
+            text: text[..cut].to_string(), special_spans: Some(spans[..2].to_vec()),
+        }, 1);
+        let actual = tok.encode_continuation(&text, &spans, Some((2, prefix)), 8);
+        let prompt = EncodedPrompt { text, special_spans: Some(spans) };
+        assert_eq!(actual, tok.encode_prompt(&prompt, 1));
+        assert_eq!(actual, tok.encode_prompt(&prompt, 8));
     }
 
     #[test]
@@ -819,6 +859,7 @@ mod prompt_tests {
 
     #[test]
     fn parallel_prompt_preserves_marked_and_literal_tokens_under_contention() {
+        let _guard = WORKER_TEST.lock().unwrap();
         let tok = prompt_tokenizer();
         let mut text = String::from("prefix 한글");
         let mut spans = Vec::new();

@@ -910,6 +910,7 @@ pub(crate) struct Gen {
     req_id: u64,
     session_id: u64,
     prompt_text: String,
+    prompt_controls: Option<Vec<(usize, usize)>>,
     pub(crate) prompt_ids: Vec<u32>,
     /// Vision: the prompt's image spans (empty for a text request) — what the session table matches a
     /// reuse on, and what `finish_session` records.
@@ -1217,6 +1218,7 @@ impl Gen {
             &self.ids,
             &self.app.tok,
         );
+        finished.controls = self.prompt_controls.take();
         let evicted = sessions.finish_prepared(self.session_id, &mut finished);
         drop(sessions);
         drop(finished);
@@ -1284,7 +1286,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
     if !p.images.is_empty() {
         return start_images(app, p, pass, info, received_at).await;
     }
-    let (plan, prediction, guard) = {
+    let (plan, prediction, guard, prompt_controls) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
         let special_spans = p.special_spans.clone();
@@ -1302,10 +1304,11 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
                 pred.extend(app2.tok.encode_parallel(part, app2.cfg.tokenize_threads));
             }
             pred.truncate(app2.cfg.prediction_max);
-            let (plan, released) = if special_spans.is_some() {
-                let ids = app2.tok.encode_prompt(&EncodedPrompt { text, special_spans }, app2.cfg.tokenize_threads);
-                let mut t = app2.sessions.lock().unwrap();
-                t.plan_ids(ids)
+            let (plan, released) = if let Some(spans) = &special_spans {
+                // Keep tokenization outside the session lock, including on a cache miss.
+                let prefix = app2.sessions.try_lock().ok().and_then(|t| t.template_prefix(&text, spans));
+                let ids = app2.tok.encode_continuation(&text, spans, prefix, app2.cfg.tokenize_threads);
+                app2.sessions.lock().unwrap().plan_ids(ids)
             } else {
                 let mut t = app2.sessions.lock().unwrap();
                 t.plan(&text, &app2.tok, app2.cfg.tokenize_threads)
@@ -1320,7 +1323,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
                 base_session_id: plan.base_session_id,
                 active: true,
             };
-            (plan, pred, guard)
+            (plan, pred, guard, special_spans)
         })
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()))?
@@ -1378,6 +1381,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         req_id,
         session_id: plan.session_id,
         prompt_text: p.prompt.clone(),
+        prompt_controls,
         context: Some(ContextShare::new(&app.context_tokens, plan.ids.len())),
         prompt_ids: plan.ids,
         spans: Vec::new(),
@@ -1513,6 +1517,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         req_id,
         session_id: plan.session_id,
         prompt_text: p.prompt.clone(),
+        prompt_controls: None,
         context: Some(ContextShare::new(&app.context_tokens, plan.ids.len())),
         prompt_ids: plan.ids,
         spans,
