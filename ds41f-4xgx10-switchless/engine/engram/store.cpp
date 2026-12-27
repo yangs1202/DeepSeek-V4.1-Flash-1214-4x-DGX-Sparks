@@ -401,7 +401,7 @@ struct Store::Impl {
             dest = r.out + (size_t(a.p) * kCols + a.c) * kRowBytes;
           }
           const uint64_t key = key_of(r.layer, row);
-          const bool decode = r.n_pos <= 64;
+          const bool decode = r.decode_priority();
           if (const uint8_t* hit = cache.find(key, decode)) {
             std::memcpy(dest, hit, kRowBytes);
             hits++;
@@ -628,7 +628,7 @@ struct Store::Impl {
     Miss& m = misses[s.miss];
     bool any_decode = false;
     for (uint32_t wi = m.waiters; wi != kNone; wi = waiters[wi].next) {
-      if (q[waiters[wi].req % kQ].r.n_pos <= 64) {
+      if (q[waiters[wi].req % kQ].r.decode_priority()) {
         any_decode = true;
         break;
       }

@@ -1,0 +1,31 @@
+name: Engram compaction
+
+on:
+  pull_request:
+    paths:
+      - 'ds41f-4xgx10-switchless/engine/engram/compact.h'
+      - 'ds41f-4xgx10-switchless/engine/engram/engram.h'
+      - 'ds41f-4xgx10-switchless/engine/engram/store.cpp'
+      - 'ds41f-4xgx10-switchless/engine/model/prefill.cu'
+      - 'ds41f-4xgx10-switchless/engine/model/prefill.h'
+      - 'ds41f-4xgx10-switchless/engine/model/v18_flags.h'
+      - 'ds41f-4xgx10-switchless/engine/comm/ring_config.h'
+      - 'ds41f-4xgx10-switchless/engine/engram/tools/compact_test.cpp'
+      - '.github/workflows/engram-compact.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  engram-compact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and run Engram compaction regression test
+        working-directory: ds41f-4xgx10-switchless/engine
+        run: |
+          g++ -std=c++17 -O2 -I. -DDSGB10_RANKS=4 engram/tools/compact_test.cpp -o "$RUNNER_TEMP/compact_test"
+          "$RUNNER_TEMP/compact_test"
