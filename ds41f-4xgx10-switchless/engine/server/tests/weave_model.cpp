@@ -479,6 +479,10 @@ static bool fair_replay() {
 
 static bool decode_budget() {
   using namespace srv::weave;
+  if (!DecodeBudget::fits_long_read(10, 8320, 8192, 128) ||
+      DecodeBudget::fits_long_read(11, 8320, 8192, 128) ||
+      DecodeBudget::fits_long_read(1, 8319, 8192, 128) ||
+      DecodeBudget::fits_long_read(1, 8320, 1024, 128)) return false;
   if (DecodeBudget::can_extend(true, false, 10, 1) || DecodeBudget::can_extend(false, false, 1, 1) ||
       DecodeBudget::can_extend(false, false, 5, 5) || !DecodeBudget::can_extend(false, false, 6, 5)) return false;
   auto fourth = [](FairBudget b, uint64_t decoder, uint64_t read, bool small, uint64_t pause, uint64_t first) {
@@ -517,6 +521,7 @@ static bool decode_replay(int steps, bool small, bool queued = false) {
   const int pieces = small ? 70 * 7 : 720;
   const int slice = 29000, step = 29000;
   int baseline = 0;
+  int baseline_prefill = 0;
   for (bool enabled : {false, true}) {
     DecodeBudget d;
     uint64_t read = 0;
@@ -528,8 +533,11 @@ static bool decode_replay(int steps, bool small, bool queued = false) {
       if (!left) continue;
       now += step;
       if (!--left) decoded = now;
-      const bool interior = small ? i % 7 < 4 : i % 16 != 15;
+      // Long fixture: 72 ten-slice chunks at the minimum fair width.
+      const bool interior = small ? i % 7 < 4 : i % 10 != 9;
+      const int future = (71 - i / 10) * 2048;
       if (enabled && interior && DecodeBudget::can_extend(false, queued, left, 1) &&
+          (small || DecodeBudget::fits_long_read(left, future, 2048, 128)) &&
           d.allow({96000, 6000, step, step}, read, small, slice, step)) {
         now += step;
         d.charge(read, step);
@@ -540,8 +548,11 @@ static bool decode_replay(int steps, bool small, bool queued = false) {
     std::printf("synthetic budget=%d small=%d queued=%d steps=%d decode_ms=%d prefill_ms=%d extras=%u\n",
                 int(enabled), int(small), int(queued), steps, decoded / 1000, prefilled / 1000, d.extras);
     if (now != steps * step + pieces * slice || d.spent_us > DecodeBudget::limit_us) return false;
-    if (!enabled) baseline = decoded;
-    else if (queued) {
+    if (!enabled) {
+      baseline = decoded;
+      baseline_prefill = prefilled;
+    } else if (prefilled != baseline_prefill) return false;
+    else if (queued || steps >= pieces) {
       if (d.turns || d.extras || decoded != baseline) return false;
     } else {
       // Four interior boundaries earn one extension per seven-slice read.

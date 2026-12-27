@@ -2456,11 +2456,14 @@ class Server {
       else if (now - r.t_chunk >= 2e-6 * pf_target_us()) return why;
     }
     if (!read || read->resume || read->owns_images || Io::cancelled(read->f.rq)) return why;
+    const bool small = read->n - read->q <= 2048;
+    if (!small && !weave::DecodeBudget::fits_long_read(left, read->n - owner_.pos - owner_.rows,
+                                                       active_chunk_rows(true), kReplay)) return why;
     // Price the entire continuation before granting it, even if decode_one
     // later trims or invalidates it. Keep one deadline across both steps.
     auto budget = fair_budget(now, read->t_chunk, 1);
     budget.decode_us = std::max(budget.decode_us, model::batch_tail_us(1, model::ops::spec_body(rows) + 1));
-    if (!f.decode_budget.allow(budget, read->extra_decode_us, read->n - read->q <= 2048,
+    if (!f.decode_budget.allow(budget, read->extra_decode_us, small,
                                us(start - f.t_paused), us(now - start)))
       return why;
     deadline_.oldest_enqueue_s = read->t_chunk;

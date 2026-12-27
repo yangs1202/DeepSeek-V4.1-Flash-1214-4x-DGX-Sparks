@@ -101,6 +101,15 @@ struct DecodeBudget {
     return !cancelled && !pending && remaining > rows;
   }
 
+  // With sustained decode, advancing it at the expense of the last prefill
+  // just moves the delay to TTFT. For long reads count only full future
+  // encoder chunks, excluding the CED replay tail. At the fair minimum
+  // width (2048), 20 layers yield at least ten times (Engram at 1,14).
+  // Assume only one output token per ordinary turn, regardless of drafts.
+  static bool fits_long_read(int left, int future_rows, int cap, int replay) {
+    return cap >= 2048 && left <= 10LL * (std::max(0, future_rows - replay) / cap);
+  }
+
   bool allow(const FairBudget& read, uint64_t read_spent_us, bool short_read,
              uint64_t paused_us, uint64_t first_us) {
     // Count only contested turns. Do not bank missed opportunities.
