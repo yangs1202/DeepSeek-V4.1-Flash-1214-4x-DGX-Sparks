@@ -486,6 +486,13 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   tot.written = c.pos0;
   tot.spec_tok = c.spec_tok, tot.spec_ms = c.spec_ms;
   Cmd cc = c;
+  const bool resume = model::kRanks == 4 && kn.resume && c.max_steps > 0;
+  // A resumed first step counts as a verify step in both loops. Charge a
+  // one-row fallback as a fresh step when switching within the same budget.
+  if (resume) {
+    const int cap = std::min({int(model::ops::kSessTok), cc.max_new, cc.limit - cc.pos0});
+    cc.rows = copy_resume_rows(cc.tokens, cc.rows, cap, model::kVocab);
+  }
   int32_t last = c.tokens[0];
   bool copy = kn.mintok <= 0 && cs.ready(kn.enter);
   int switches = 0, bsteps = 0, at0 = copy ? 0 : -1, src0 = cs.src, mlen0 = cs.mlen;
@@ -504,6 +511,10 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       BatchEntry x;
       x.slot = m.slot(), x.handle = cc.handle, x.pos0 = cc.pos0, x.token = cc.tokens[0];
       x.max_new = cc.max_new, x.limit = cc.limit, x.snap_every = cc.snap_every;
+      if (resume && cc.rows > 1) {
+        x.resume_rows = cc.rows;
+        std::copy_n(cc.tokens, cc.rows, x.resume_tokens);
+      }
       x.n_stop = cc.n_stop;
       std::copy(cc.stop, cc.stop + kMaxStop, x.stop);
       x.sp = cc.sp;
@@ -536,7 +547,10 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     tot.spec_tok = e.spec_tok, tot.spec_ms = e.spec_ms;
     (void)first;
     if (e.why != kEndSwitch) {
-      if (!copy && e.next_rows > 1) {
+      // The next turn might be shared. Validate here before handing drafts
+      // back to the scheduler, not only when entering another solo run.
+      const bool keep = !copy || (resume && e.why == kEndPause);
+      if (keep && copy_resume_rows(e.next_tok, e.next_rows, model::ops::kSessTok, model::kVocab) > 1) {
         tot.next_rows = e.next_rows;
         tot.next_pos0 = e.next_pos0;
         std::copy(e.next_tok, e.next_tok + e.next_rows, tot.next_tok);

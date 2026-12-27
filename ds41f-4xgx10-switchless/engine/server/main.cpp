@@ -682,7 +682,8 @@ void check_copy_config(comm::Ring& ring, const Args& a) {
       {"COPY", c.on}, {"COPY_SELF", c.self}, {"COPY_SAM", c.sam}, {"COPY_ROWS", c.rows},
       {"COPY_SHARED", c.shared}, {"COPY_MATCH", c.match}, {"COPY_N0", c.n0}, {"COPY_RESET", c.reset},
       {"COPY_MODE", c.mode}, {"COPY_ENTER", c.enter}, {"COPY_EXIT", c.exit}, {"COPY_BACKOFF", c.backoff},
-      {"COPY_MINTOK", c.mintok}, {"COPY_SW", c.sw}, {"COPY_DELTA", c.delta},
+      // Keep the startup exchange width unchanged. Resume requires switching.
+      {"COPY_MINTOK", c.mintok}, {"COPY_SW/RESUME", c.sw | (int(c.resume) << 1)}, {"COPY_DELTA", c.delta},
       {"spec", a.spec}, {"slots", a.slots}, {"draft_rows", dspark::draft_rows()},
       {"draft_rows_batch", dspark::draft_rows_batch()}, {"TP8_COST", model::batch_tp8_cost_on() ? 1.0 : 0.0},
       {"BATCH_COST_FP", (double)model::batch_cost_fingerprint()}, {"BATCH_LAM_MAX", model::batch_lambda_max()},

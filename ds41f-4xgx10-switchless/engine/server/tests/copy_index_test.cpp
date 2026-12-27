@@ -1,7 +1,21 @@
 #include "server/copy.h"
+#include <cassert>
 #include <cstdio>
 
 int main() {
+  int32_t tokens[] = {42, 0, 99, 1};
+  for (int rows : {-1, 0, 1, 5, INT32_MAX})
+    assert(srv::copy_resume_rows(tokens, rows, 4, 100) == 1);
+  for (int rows : {2, 3, 4}) {
+    assert(srv::copy_resume_rows(tokens, rows, 4, 100) == rows);
+    assert(srv::copy_resume_rows(tokens, rows, rows - 1, 100) == 1);
+  }
+  for (int invalid : {-1, 100}) {
+    tokens[3] = invalid;
+    assert(srv::copy_resume_rows(tokens, 4, 4, 100) == 1);
+    assert(srv::copy_resume_rows(tokens, 3, 4, 100) == 3);
+  }
+
   std::vector<int32_t> corpus = {-1, 1, 2, 3, 4, 7, 1, 2, 3, 4, 8, 1, 2, 3, 4, 9};
   srv::CopyIndex index;
   index.extend(corpus.data(), corpus.size());
