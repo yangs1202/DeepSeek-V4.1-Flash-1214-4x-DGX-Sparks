@@ -15,7 +15,7 @@ use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
 use crate::protocol::{DoneReason, Submit, FLAG_IMAGES, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED};
 use crate::pyjson::truthy;
-use crate::session::SessionTable;
+use crate::session::{FinishedSession, SessionTable};
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 use axum::body::Bytes;
 use axum::extract::State;
@@ -911,7 +911,7 @@ pub(crate) struct Gen {
     prompt_text: String,
     pub(crate) prompt_ids: Vec<u32>,
     /// Vision: the prompt's image spans (empty for a text request) — what the session table matches a
-    /// reuse on, and what `finish_images` records.
+    /// reuse on, and what `finish_session` records.
     spans: Vec<(u32, u32, u64)>,
     rx: mpsc::UnboundedReceiver<EngineEvent>,
     stop_ids: Vec<u32>,
@@ -1107,18 +1107,8 @@ impl Gen {
                         Some(te) if self.parser_was_thinking() => kept.iter().position(|&x| x == te).unwrap_or(kept.len()),
                         _ => 0,
                     };
-                    let evicted = self.app.sessions.lock().unwrap().finish_images(
-                        self.session_id,
-                        &self.prompt_text,
-                        &self.prompt_ids,
-                        &self.spans,
-                        &self.ids,
-                        &self.app.tok,
-                    );
-                    for s in evicted {
-                        self.app.engine.release(s);
-                    }
                     let usage = Usage { prompt: self.prompt_ids.len(), cached: d.cached_tokens, completion: self.kept, reasoning };
+                    self.finish_session();
                     let total = self.t0.elapsed().as_secs_f64();
                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
                     if let Some(first_token) = self.first_token {
@@ -1207,6 +1197,24 @@ impl Gen {
         }
     }
 
+    fn finish_session(&mut self) {
+        // A concurrent planner must not see the old prefix while we build the new history.
+        let mut sessions = self.app.sessions.lock().unwrap();
+        let mut finished = FinishedSession::new(
+            std::mem::take(&mut self.prompt_text),
+            std::mem::take(&mut self.prompt_ids),
+            std::mem::take(&mut self.spans),
+            &self.ids,
+            &self.app.tok,
+        );
+        let evicted = sessions.finish_prepared(self.session_id, &mut finished);
+        drop(sessions);
+        drop(finished);
+        for s in evicted {
+            self.app.engine.release(s);
+        }
+    }
+
     fn parser_was_thinking(&self) -> bool {
         self.prompt_text.ends_with(crate::encoding::THINK_START)
     }
@@ -1218,17 +1226,7 @@ impl Drop for Gen {
             // The client went away mid-request. A cancelled session keeps what it processed, of
             // which what we received is a prefix: still good for the conversation's next turn.
             self.app.engine.cancel(self.req_id);
-            let evicted = self.app.sessions.lock().unwrap().finish_images(
-                self.session_id,
-                &self.prompt_text,
-                &self.prompt_ids,
-                &self.spans,
-                &self.ids,
-                &self.app.tok,
-            );
-            for s in evicted {
-                self.app.engine.release(s);
-            }
+            self.finish_session();
         }
     }
 }
