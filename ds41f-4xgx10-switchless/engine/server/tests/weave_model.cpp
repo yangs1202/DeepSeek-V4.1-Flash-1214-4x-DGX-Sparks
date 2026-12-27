@@ -384,6 +384,35 @@ static bool tail_slices() {
          tail_slice_end(19, 2500, 20, kMask, 100, 0, 40, 50) == 20;
 }
 
+static bool fair_batch_slices() {
+  using namespace srv::weave;
+  constexpr uint64_t mask = (1ull << 1) | (1ull << 14);
+  if (fair_batch_rows(0, 0, 2, 2, false) != 1 || fair_batch_rows(12, 4, 5, 5, false) != 16 ||
+      fair_batch_rows(13, 4, 5, 5, false) || fair_batch_rows(0, 4, 4, 5, false) ||
+      fair_batch_rows(0, 4, 5, 4, false) || fair_batch_rows(0, 1, 5, 5, true)) return false;
+  // 2 ms age + 44 ms decode + 4 ms margin + 1.25 * 32 ms = 90 ms.
+  auto plan = [&](int bs, int drafts, uint32_t step, uint32_t tail, uint32_t pair, bool aged = true) {
+    return fair_batch_slice_end(6, 2688, 20, mask, bs, drafts, 90000, 2000, step, tail, pair, aged);
+  };
+  if (plan(3, 3, 44000, 30000, 32000) != 8 || plan(4, 16, 30000, 44000, 32000) != 8 ||
+      plan(3, 8, 44001, 30000, 32000) != 7 || plan(4, 8, 30000, 44001, 32000) != 7 ||
+      plan(3, 8, 44000, 30000, 32001) != 7 || plan(3, 8, 1, 1, UINT32_MAX) != 7 ||
+      plan(3, 8, 1, 1, 1, false) != 7 || plan(3, 8, 0, 1, 1) != 7 ||
+      plan(3, 8, 1, 0, 1) != 7 || plan(3, 8, 1, 1, 0) != 7) return false;
+  for (int rows : {2048, 2049, 2688, 2816, 2817})
+    for (int bs = 2; bs <= 5; ++bs)
+      for (int r : {bs - 1, bs, 16, 17})
+        for (int l = 0; l < 20; ++l) {
+          if ((mask >> l) & 1u) continue;
+          const int normal = slice_end(true, false, l, rows, 20, mask);
+          const bool join = (bs == 3 || bs == 4) && r >= bs && r <= 16 &&
+                            rows > 2048 && rows <= 2816 && l >= 2 && l <= 11;
+          const int end = fair_batch_slice_end(l, rows, 20, mask, bs, r, 90000, 2000, 40000, 44000, 32000, true);
+          if (end != normal + int(join) || ((mask >> end) & 1u)) return false;
+        }
+  return true;
+}
+
 static bool fair_turns() {
   using namespace srv::weave;
   const FairBudget single{96000, 6000, 0, 26000}, batch{96000, 6000, 0, 38000};
@@ -478,6 +507,7 @@ static bool fair_replay() {
 }
 
 int main() {
+  if (!fair_batch_slices()) return std::printf("fair batch slices failed\n"), 1;
   if (!fair_turns() || !fair_replay()) return std::printf("fair scheduling failed\n"), 1;
   if (!local_pair_rewind()) return std::printf("local_pair_rewind failed\n"), 1;
   if (!slice_boundaries()) return std::printf("slice_boundaries failed\n"), 1;
