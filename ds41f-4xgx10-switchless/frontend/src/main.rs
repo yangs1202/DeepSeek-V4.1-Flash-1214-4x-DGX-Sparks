@@ -156,6 +156,7 @@ fn serve(args: &[String]) {
     let table_age_s = (parse_opt(args, "--table-days", 7f64) * 86400.0) as u64;
     let tok = std::sync::Arc::new(load_tokenizer(args));
     let socket = opt(args, "--engine-socket").unwrap_or_else(|| dsfront::protocol::DEFAULT_SOCKET.into());
+    let telemetry = dsfront::telemetry::init();
     runtime().block_on(async move {
         let engine = dsfront::engine::EngineClient::start(socket.into());
         let app = App::new(cfg, tok, engine);
@@ -215,6 +216,9 @@ fn serve(args: &[String]) {
             eprintln!("{}", saver.save_sessions(t, table_age_s));
         }
     });
+    if let Some(provider) = telemetry {
+        let _ = provider.shutdown();
+    }
 }
 
 /// 0.0.0.0, ::, and :: with 0.0.0.0 mapped into it: every address of the box
