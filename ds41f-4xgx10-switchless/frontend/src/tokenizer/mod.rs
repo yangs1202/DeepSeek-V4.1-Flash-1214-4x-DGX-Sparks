@@ -812,6 +812,9 @@ mod prompt_tests {
             let expected: Vec<_> = spans.iter().rev().flat_map(|&(a, e)| [e, a]).filter(|&p| p <= shared).collect();
             assert_eq!(tok.added_edges(&text, shared).collect::<Vec<_>>(), expected, "shared={shared}");
         }
+        // The unknown marker puts the first split inside the normalized token 한글.
+        let text = format!("한글{}<unknown>", "z".repeat(256));
+        assert_eq!(tok.added_edges(&text, text.len()).collect::<Vec<_>>(), ["한글".len(), 0]);
     }
 
     #[test]
