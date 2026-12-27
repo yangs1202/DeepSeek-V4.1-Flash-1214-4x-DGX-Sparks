@@ -40,6 +40,37 @@ struct Session {
     t_used: u64,
 }
 
+/// Build the next history while the session is still busy, before locking the table.
+pub(crate) struct FinishedSession {
+    text: String,
+    ids: Vec<u32>,
+    ends: Vec<usize>,
+    spans: Vec<(u32, u32, u64)>,
+    prompt_len: usize,
+}
+
+impl FinishedSession {
+    pub(crate) fn new(
+        mut text: String,
+        mut ids: Vec<u32>,
+        spans: Vec<(u32, u32, u64)>,
+        generated: &[u32],
+        tok: &Tokenizer,
+    ) -> Self {
+        let prompt_len = text.len();
+        // Generated text that is not valid UTF-8 cannot come back verbatim; keep the prompt only.
+        if let Ok(g) = std::str::from_utf8(&tok.decode_bytes(generated)) {
+            text.reserve_exact(g.len());
+            ids.reserve_exact(generated.len());
+            text.push_str(g);
+            ids.extend_from_slice(generated);
+        }
+        let (ends, at) = ends_of(&ids, &spans, tok);
+        debug_assert_eq!(at, text.len());
+        Self { text, ids, ends, spans, prompt_len }
+    }
+}
+
 pub struct Plan {
     pub session_id: u64,
     /// The session a new session may fork from (0 = none).
@@ -620,22 +651,21 @@ impl SessionTable {
         generated: &[u32],
         tok: &Tokenizer,
     ) -> Vec<u64> {
-        let Some(s) = self.sessions.get_mut(&session_id) else { return Vec::new() };
-        let gen_bytes = tok.decode_bytes(generated);
-        let mut text = prompt_text.to_string();
-        let mut ids = prompt_ids.to_vec();
-        // Generated text that is not valid UTF-8 cannot come back verbatim; keep the prompt only.
-        if let Ok(g) = std::str::from_utf8(&gen_bytes) {
-            text.push_str(g);
-            ids.extend_from_slice(generated);
+        if !self.sessions.contains_key(&session_id) {
+            return Vec::new();
         }
-        let (ends, at) = ends_of(&ids, spans, tok);
-        debug_assert_eq!(at, text.len());
-        s.text = text;
-        s.ids = ids;
-        s.ends = ends;
-        s.spans = spans.to_vec();
-        s.prompt_len = prompt_text.len();
+        let mut finished = FinishedSession::new(prompt_text.to_string(), prompt_ids.to_vec(), spans.to_vec(), generated, tok);
+        self.finish_prepared(session_id, &mut finished)
+    }
+
+    /// Swap out the previous buffers so the caller can free them after unlocking.
+    pub(crate) fn finish_prepared(&mut self, session_id: u64, finished: &mut FinishedSession) -> Vec<u64> {
+        let Some(s) = self.sessions.get_mut(&session_id) else { return Vec::new() };
+        std::mem::swap(&mut s.text, &mut finished.text);
+        std::mem::swap(&mut s.ids, &mut finished.ids);
+        std::mem::swap(&mut s.ends, &mut finished.ends);
+        std::mem::swap(&mut s.spans, &mut finished.spans);
+        s.prompt_len = finished.prompt_len;
         s.busy = false;
         self.evict(session_id, 0)
     }
@@ -1071,6 +1101,40 @@ mod tests {
             "model": {"type": "BPE", "vocab": vocab, "merges": []},
             "added_tokens": [{"id": crate::vision::IMAGE_TOKEN_ID, "content": crate::encoding::IMAGE_PLACEHOLDER, "special": true, "normalized": false}]
         }).to_string()).unwrap()
+    }
+
+    #[test]
+    fn prepared_history_keeps_the_old_prefix_until_commit() {
+        let tok = byte_tokenizer();
+        let mut t = SessionTable::new(8, 1 << 20);
+        let text = "a".repeat(256);
+        let ids = tok.encode(&text);
+        let (first, _) = t.plan_ids(ids.clone());
+        let id = first.session_id;
+        t.finish(id, &text, &ids, &[], &tok);
+
+        let (next, _) = t.plan_ids(ids.clone());
+        assert_eq!(next.session_id, id);
+        let mut finished = FinishedSession::new(text.clone(), next.ids, vec![], &tok.encode("한글"), &tok);
+        let (fork, _) = t.plan_ids(ids.clone());
+        assert_eq!((fork.base_session_id, fork.reused), (id, ids.len()));
+        assert!(t.sessions[&id].busy);
+        assert!(t.finish_prepared(id, &mut finished).is_empty());
+        assert_eq!(finished.ids, ids);
+        let s = &t.sessions[&id];
+        assert!(!s.busy);
+        assert_eq!(s.prompt_len, text.len());
+        assert_eq!(s.text, format!("{text}한글"));
+        assert_eq!(s.ids, tok.encode(&s.text));
+        assert_eq!(s.ends, (1..=s.text.len()).collect::<Vec<_>>());
+        t.unplan(fork.session_id);
+        t.unpin_fork(id);
+
+        let mut invalid = FinishedSession::new(text.clone(), ids.clone(), vec![], &[0xff], &tok);
+        assert_eq!((invalid.text.as_str(), &invalid.ids), (text.as_str(), &ids));
+        t.abandon(id);
+        assert!(t.finish_prepared(id, &mut invalid).is_empty());
+        assert_eq!(t.len(), 0);
     }
 
     /// A client re-encodes an image it already sent (a screenshot recompressed as the history grows):
