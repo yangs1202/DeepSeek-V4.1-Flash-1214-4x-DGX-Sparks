@@ -40,6 +40,7 @@ upstream 대비 수정한 것:
 | `perf(frontend): skip impossible DSML matches while streaming` | `ds41f-4xgx10-switchless/frontend/src/encoding.rs` | 스트리밍 중 특수 토큰의 위치를 확인할 때 DSML 표식이 없는 구간은 검색을 건너뛴다. 다음 조각에서 도구 호출이 시작될 수 있는 접미사는 유지한다. |
 | `perf(frontend): search session cut points from the last added token` | `ds41f-4xgx10-switchless/frontend/src/session.rs`, `tokenizer/mod.rs` | 이미지 요청 등에서 공통 텍스트 끝에 가까운 제어 토큰 경계부터 확인한다. 재사용할 수 있는 경계를 찾으면 앞부분의 토큰 탐색을 생략한다. |
 | `perf(frontend): reuse 1214 prompt IDs through matching controls` | `ds41f-4xgx10-switchless/frontend/src/server.rs`, `session.rs`, `tokenizer/mod.rs` | 1214 텍스트 요청에서 마지막으로 완료된 적격 세션과 바이트 및 제어 토큰 구간이 일치하면 64 KiB 이상인 공통 부분의 마지막 제어 토큰까지 입력 ID를 재사용한다. 생성 ID는 제외하고 나머지만 토큰화한다. 저장 파일과 엔진의 KV 재사용 판정은 그대로 유지한다. |
+| `perf(engine): opt into MT2 for two exact 64-row copy projections` | `ds41f-4xgx10-switchless/engine/model/model.cu` | TP4에서 단일 요청의 64행 exact copy 검증 시 `wqa`+`wkv`와 Engram `e_wkv`에만 `mt=2`를 적용한다. 기본값은 꺼짐이며 `ENGINE_EXTRA_ARGS`에 `--setenv DSGB10_EXACT64_MT2=1`을 추가해 켠다. |
 
 작업 규칙과 upstream 동기화 절차는 [AGENTS.md](AGENTS.md)에 있다.
 

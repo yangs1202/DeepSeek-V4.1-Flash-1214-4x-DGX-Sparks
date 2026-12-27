@@ -205,6 +205,11 @@ int wide_mt() {
   static const int v = getenv("DSGB10_WIDE_EXACT_MT") ? atoi(getenv("DSGB10_WIDE_EXACT_MT")) : 1;
   return v == 2 ? 2 : 1;
 }
+// The regular batch graph can also run exact wide kernels. Tune only the solo copy body.
+bool exact64_mt2(int R) {
+  static const bool on = comm::kRanks == 4 && parse_strict_int_env("DSGB10_EXACT64_MT2", 0) == 1;
+  return on && g_xbody && R == 64;
+}
 // DSGB10_TARGET_MT2=bits (mask 227): geometry-specific mt=2 in Model::Impl::attention (all STACK:0, R<=32 guarded):
 //   bit 1:   wo_b (R=1..8, local copy of c8 with wk=16)
 //   bit 2:   fused q_norm + wq_b (R=2..8, local copy of c8k with wk=8)
@@ -822,7 +827,9 @@ void Model::Impl::engram_apply(int L, int R) {
   const int eg = R > kDecodeRows ? ((wide_exact() & 16) ? kDecodeRows : 0) : R > dsk::kLowRows && (r16_exact() & 16) ? dsk::kLowRows : 0;
   if (eg && R > kDecodeRows && (wide_exact() & 64)) {  // exact wide: the decode GEMV's sums, one read of the weights
     const dsk::Fp8Seg es{w.e_wkv, w.e_skv, e_kv, kEngramN};
-    dsk::gemv_fp8_rows(e_xq, e_xs, R, &es, 1, kEngramK, c8k, st);
+    dsk::GemvCfg cw = c8k;
+    if (exact64_mt2(R)) cw.mt = 2;
+    dsk::gemv_fp8_rows(e_xq, e_xs, R, &es, 1, kEngramK, cw, st);
   } else if (eg) {  // exact: the decode GEMV in groups
     for (int r0 = 0; r0 < R; r0 += eg)
       dsk::gemv_fp8(e_xq + (size_t)r0 * kEngramK, e_xs + (size_t)r0 * (kEngramK / 32), std::min(eg, R - r0),
@@ -906,7 +913,9 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     }
   } else if ((wx & 65) == 65) {  // exact wide: the 16-row GEMV's sums, one read of the weights
     dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, attn_y, yq, ys, st, norm_nt(c8k, R));
-    dsk::gemv_fp8_rows(yq, ys, R, seg, 2, kDim, c8k, st);
+    dsk::GemvCfg cw = c8k;
+    if (exact64_mt2(R)) cw.mt = 2;
+    dsk::gemv_fp8_rows(yq, ys, R, seg, 2, kDim, cw, st);
   } else if (wx & 1) {  // exact: the 16-row GEMV in groups
     dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, attn_y, yq, ys, st, norm_nt(c8k, R));
     for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
