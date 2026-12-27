@@ -1853,6 +1853,9 @@ impl StreamParser {
 
     /// Find the earliest DSML block opener (spaced or unspaced) in `self.buf`.
     fn find_block_open(&self) -> Option<(usize, &'static str, DsmlSpelling)> {
+        if self.provenance && self.auth_dsml.is_empty() {
+            return None;
+        }
         let mut best: Option<(usize, &'static str, DsmlSpelling)> = None;
         for &(opener, sp) in BLOCK_OPENERS {
             if let Some(p) = self.find_marker(0, opener) {
@@ -1896,8 +1899,12 @@ impl StreamParser {
         let p_end = self.param_end;
         let mut cur = self.scan.max(value_start);
         loop {
-            let next_end = self.find_marker(cur, p_end);
-            let next_open = self.find_marker(cur, p_open);
+            // Both delimiters require an authenticated DSML offset at or after the scan position.
+            let (next_open, next_end) = if self.provenance && self.auth_dsml.last().is_none_or(|&off| off < cur) {
+                (None, None)
+            } else {
+                (self.find_marker(cur, p_open), self.find_marker(cur, p_end))
+            };
             match (next_open, next_end) {
                 (Some(op), Some(ep)) if op < ep => {
                     // Only count a nested opener that has a complete parameter header (`name="..."...>`).
@@ -2095,7 +2102,14 @@ impl StreamParser {
                         }
                         continue;
                     }
-                    let keep = if at_end {
+                    // Before a DSML token arrives, only a trailing newline or '<' can start an opener.
+                    let keep = if at_end
+                        || (self.provenance
+                            && Self::auth_holdback_on()
+                            && self.auth_eos.is_empty()
+                            && self.auth_dsml.is_empty()
+                            && !self.buf.ends_with(['\n', '<']))
+                    {
                         0
                     } else if self.phase == Phase::Content {
                         let mut markers = Vec::with_capacity(BLOCK_OPENER_STRS.len() + 1);
@@ -2766,6 +2780,42 @@ mod tests {
         p.finish(&mut deltas);
         assert_eq!(deltas, vec![Delta::ToolCall(0, "computer_bash".into(), "{\"computer\": \"05b7dd08\", \"timeout_ms\": 5000}".into())]);
         assert_eq!(p.duplicate_params(), 2);
+    }
+
+    #[test]
+    fn stream_parser_split_authenticated_dsml() {
+        let text = format!(
+            "안녕\n\n<{DSML} calls>\n<{DSML} invoke name=\"run\">\n<{DSML} parameter name=\"q\" string=\"true\">🧪 hello world 0123456789 한글</{DSML} parameter>\n</{DSML} invoke>\n</{DSML} calls>{EOS}"
+        );
+        let mut parser = StreamParser::with_tools_streaming(ThinkingMode::Chat, true, true);
+        let mut out = Vec::new();
+        for (offset, ch) in text.char_indices() {
+            let tail = &text[offset..];
+            let markers: &[(usize, ControlMarker)] = if tail.starts_with(DSML) {
+                &[(0, ControlMarker::Dsml)]
+            } else if tail.starts_with(EOS) {
+                &[(0, ControlMarker::Eos)]
+            } else {
+                &[]
+            };
+            parser.push_marked(&tail[..ch.len_utf8()], markers, &mut out);
+        }
+        parser.finish(&mut out);
+        assert!(parser.saw_eos);
+        assert_eq!(parser.tool_calls_seen(), 1);
+        assert_eq!(
+            out[..3],
+            [Delta::Content("안".into()), Delta::Content("녕".into()), Delta::ToolCallStart(0, "run".into())]
+        );
+        assert_eq!(out.last(), Some(&Delta::ToolCallEnd(0)));
+        let args: String = out[3..out.len() - 1]
+            .iter()
+            .map(|delta| match delta {
+                Delta::ToolCallArgs(0, value) => value.as_str(),
+                other => panic!("unexpected delta: {other:?}"),
+            })
+            .collect();
+        assert_eq!(args, r#"{"q": "🧪 hello world 0123456789 한글"}"#);
     }
 
     #[test]
