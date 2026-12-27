@@ -23,7 +23,7 @@ upstream 대비 수정한 것:
 
 | 커밋 | 파일 | 내용 |
 |---|---|---|
-| `perf(engine): keep solo drafts across planned copy pauses` | `ds41f-4xgx10-switchless/engine/server/cmd.cpp`, `copy.h`, `main.cpp` | TP4 프리필과 번갈아 실행하는 단독 디코드에서 복사 모드 전환 시 검증 대기 중인 후보를 이어 쓴다. 실험 옵션 `DSGB10_COPY_RESUME=1`은 기본 꺼짐이며 `COPY=1`, `COPY_SW=1`, `COPY_SHARED=0`과 완화 승인 비활성화가 필요하다. 후보 적중률이 낮으면 검증 비용이 늘 수 있다. |
+| `perf(engine): keep solo drafts across planned copy pauses` | `ds41f-4xgx10-switchless/engine/server/cmd.cpp`, `copy.h`, `main.cpp` | TP4 프리필과 번갈아 실행하는 단독 디코드에서 검증 대기 중인 후보를 이어 쓴다. 복사 모드로 재개할 때 복사 원문과 처음 어긋나는 후보부터 제외한다. 실험 옵션 `DSGB10_COPY_RESUME=1`은 기본 꺼짐이며 `COPY=1`, `COPY_SW=1`, `COPY_SHARED=0`과 완화 승인 비활성화가 필요하다. 원문이 실제 출력과 다르면 유효한 후보도 제외될 수 있다. |
 | `perf(engine): budget mixed CED chunks and age waiting reads` | `ds41f-4xgx10-switchless/engine/server/serve.cpp`, `weave.h` | TP4에서 디코드 시간 예산으로 CED 청크 크기를 조절하고 오래 기다린 프리필에 우선권을 준다. 기본값은 꺼짐이다. [동작과 검증 방법](ds41f-4xgx10-switchless/docs/fair-weave.md) 참고. |
 | `feat(frontend): trace generation and scheduler timings with OpenTelemetry` | `ds41f-4xgx10-switchless/frontend/src/telemetry.rs`, `engine/server/serve.cpp`, [프로토콜](ds41f-4xgx10-switchless/docs/protocol.md) | OpenAI·Anthropic 생성 요청의 대기 시간과 디코드 통계를 선택적으로 수집한다. 기본값은 꺼짐이다. [OTel 운영 설정](ds41f-4xgx10-switchless/docs/tracing.md) 참고. |
 | `f114ab4` | `ds41f-4xgx10-switchless/frontend/src/encoding.rs`, `server.rs` | 모델이 tool call 한 건 안에서 같은 parameter 이름을 두 번 쓰면 호출 전체를 버리고 DSML 태그가 본문(content)으로 새던 문제. 호출은 유지하고 마지막 값을 쓴다. |

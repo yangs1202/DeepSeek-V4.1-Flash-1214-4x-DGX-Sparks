@@ -495,6 +495,7 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   }
   int32_t last = c.tokens[0];
   bool copy = kn.mintok <= 0 && cs.ready(kn.enter);
+  if (resume && copy) cc.rows = cs.resume_rows(cc.tokens, cc.rows);
   int switches = 0, bsteps = 0, at0 = copy ? 0 : -1, src0 = cs.src, mlen0 = cs.mlen;
   int unprod = 0;  // copy drafts (DSGB10_COPY_SW): visits to copy steps in a row that ended with under kn.enter copied tokens
   for (bool first = true;; first = false) {

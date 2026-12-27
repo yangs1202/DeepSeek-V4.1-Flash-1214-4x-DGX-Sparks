@@ -337,6 +337,16 @@ struct CopySrc {
     }
   }
   bool ready(int min_match) const { return sp >= 0 && mlen >= (min_match << (CopyKnobs::get().backoff ? std::min(fails, 3) : 0)); }
+  // Keep the bonus token and stop before the first draft contradicted by
+  // the matched source. An exhausted source says nothing about later drafts.
+  int resume_rows(const int32_t* tokens, int rows) const {
+    if (sp < 0 || rows <= 1) return rows;
+    const auto& c = corpus(src)->c;
+    const int n = std::min(rows - 1, (int)c.size() - sp);
+    for (int i = 0; i < n && c[sp + i] >= 0; ++i)
+      if (tokens[i + 1] != c[sp + i]) return i + 1;
+    return rows;
+  }
   // the tokens predicted next, at most cap of them: how many
   int window(int32_t* out, int cap) const {
     if (sp < 0) return 0;

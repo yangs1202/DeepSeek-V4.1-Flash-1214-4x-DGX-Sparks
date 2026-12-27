@@ -16,6 +16,24 @@ int main() {
     assert(srv::copy_resume_rows(tokens, 3, 4, 100) == 3);
   }
 
+  srv::CopySrc src;
+  const int32_t resume[] = {42, 0, 99, 1};
+  assert(src.resume_rows(resume, 4) == 4);
+  src.src = 1;
+  src.sp = 1;
+  src.pred.c = {42, 0, 99, 1};
+  assert(src.resume_rows(resume, 4) == 4);
+  for (int i = 1; i < 4; ++i) {
+    ++src.pred.c[i];
+    assert(src.resume_rows(resume, 4) == i);
+    assert(src.resume_rows(resume, i) == i);
+    --src.pred.c[i];
+  }
+  src.pred.c = {42, 0, -1, 7};
+  assert(src.resume_rows(resume, 4) == 4);
+  src.pred.c.resize(2);
+  assert(src.resume_rows(resume, 4) == 4);
+
   std::vector<int32_t> corpus = {-1, 1, 2, 3, 4, 7, 1, 2, 3, 4, 8, 1, 2, 3, 4, 9};
   srv::CopyIndex index;
   index.extend(corpus.data(), corpus.size());
