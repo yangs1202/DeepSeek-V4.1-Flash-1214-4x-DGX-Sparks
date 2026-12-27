@@ -497,8 +497,8 @@ pub fn merge_tool_messages(messages: &[Value], enc: Encoding) -> Vec<Value> {
 pub fn sort_tool_results_by_call_order(messages: &mut [Value]) {
     let mut order: Vec<(String, usize)> = Vec::new();
     for msg in messages.iter_mut() {
-        let r = role(msg).map(str::to_string);
-        if r.as_deref() == Some("assistant") && truthy(get(msg, "tool_calls")) {
+        let r = role(msg);
+        if r == Some("assistant") && truthy(get(msg, "tool_calls")) {
             order.clear();
             if let Some(tcs) = get(msg, "tool_calls").and_then(Value::as_array) {
                 for (idx, tc) in tcs.iter().enumerate() {
@@ -520,23 +520,29 @@ pub fn sort_tool_results_by_call_order(messages: &mut [Value]) {
                     }
                 }
             }
-        } else if r.as_deref() == Some("user") && truthy(get(msg, "content_blocks")) {
-            let blocks = match get(msg, "content_blocks").and_then(Value::as_array) {
-                Some(b) => b.clone(),
-                None => continue,
+        } else if r == Some("user") && !order.is_empty() {
+            let Some(blocks) = msg.get_mut("content_blocks").and_then(Value::as_array_mut) else {
+                continue;
             };
-            let is_tr = |b: &Value| get_str(b, "type") == Some("tool_result");
-            let mut tool_blocks: Vec<Value> = blocks.iter().filter(|b| is_tr(b)).cloned().collect();
-            if tool_blocks.len() > 1 && !order.is_empty() {
-                let key_of = |b: &Value| {
+            if blocks.len() < 2 {
+                continue;
+            }
+            let mut slots: Vec<_> = blocks.iter_mut().filter(|b| get_str(b, "type") == Some("tool_result")).collect();
+            if slots.len() < 2 {
+                continue;
+            }
+            // Move only results, leaving interleaved text and images in their original slots.
+            let mut results: Vec<_> = slots
+                .iter_mut()
+                .map(|b| {
                     let id = to_json(get(b, "tool_use_id").unwrap_or(&json!("")));
-                    order.iter().find(|(k, _)| *k == id).map_or(0, |(_, i)| *i)
-                };
-                tool_blocks.sort_by_key(|b| key_of(b)); // stable, like Python's sorted
-                let mut it = tool_blocks.into_iter();
-                let new_blocks: Vec<Value> =
-                    blocks.into_iter().map(|b| if is_tr(&b) { it.next().unwrap() } else { b }).collect();
-                obj_mut(msg).insert("content_blocks".into(), Value::Array(new_blocks));
+                    let key = order.iter().find(|(k, _)| *k == id).map_or(0, |(_, i)| *i);
+                    (key, b.take())
+                })
+                .collect();
+            results.sort_by_key(|(key, _)| *key); // stable, like Python's sorted
+            for (slot, (_, result)) in slots.into_iter().zip(results) {
+                *slot = result;
             }
         }
     }
@@ -2520,6 +2526,42 @@ mod tests {
         let (prompt, _) = encode_messages_prompt(&[], &o).unwrap();
         assert!(prompt.text.is_empty());
         assert_eq!(prompt.special_spans, Some(vec![]));
+    }
+
+    #[test]
+    fn tool_result_sort_preserves_ties_and_non_result_slots() {
+        let mut msgs = [
+            json!({"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"},{"function":{"id":"c"}},{"id":"b"}]}),
+            json!({"role":"user","content_blocks":[
+                {"type":"tool_result","tool_use_id":"b","content":"first"},
+                {"type":"image","url":"stay"},
+                {"type":"tool_result","tool_use_id":"unknown"},
+                {"type":"tool_result","tool_use_id":"c"},
+                {"type":"text","text":"stay"},
+                {"type":"tool_result","tool_use_id":"a"},
+                {"type":"tool_result"},
+                {"type":"tool_result","tool_use_id":"b","content":"second"}
+            ]}),
+        ];
+        let before = msgs[1]["content_blocks"].clone();
+        sort_tool_results_by_call_order(&mut msgs);
+        // Unknown and missing IDs tie with a at zero. The last b call wins.
+        let expected: Vec<_> = [2, 1, 5, 6, 4, 3, 0, 7].map(|i: usize| before[i].clone()).into();
+        assert_eq!(msgs[1]["content_blocks"], Value::Array(expected));
+    }
+
+    #[test]
+    fn tool_result_sort_skips_missing_order_and_single_results() {
+        let mut msgs = [
+            json!({"role":"user","content_blocks":[{"type":"tool_result","tool_use_id":"b"},{"type":"tool_result"}]}),
+            json!({"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"}]}),
+            json!({"role":"user","content_blocks":[{"type":"text","text":"only"}]}),
+            json!({"role":"user","content_blocks":[{"type":"tool_result","tool_use_id":"b"}]}),
+            json!({"role":"user","content_blocks":[null,{"type":"tool_result","tool_use_id":"a"},{"type":"image"}]}),
+        ];
+        let before = msgs.clone();
+        sort_tool_results_by_call_order(&mut msgs);
+        assert_eq!(msgs, before);
     }
 
     /// A tool loop with no tools declared: 1017 keeps the turn's reasoning across the tool result,
