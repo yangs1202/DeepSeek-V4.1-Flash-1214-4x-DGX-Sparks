@@ -2693,6 +2693,7 @@ class Server {
       rr[k] = vc > 1 ? vc : 1;
       tot_rr += rr[k];
     }
+    const int requested_rows = tot_rr;  // valid continuations plus one row for each fresh entry
     static const bool alloc_v7 = !getenv("DSGB10_BATCH_ALLOC_V7") || atoi(getenv("DSGB10_BATCH_ALLOC_V7")) != 0;
     if (drafts) {
       const int wide_s = model::batch_wide_min_sessions();
@@ -2999,6 +3000,10 @@ class Server {
       if (st.pause_drained || st.pause_discarded || st.kv_retire) {
         std::snprintf(b, sizeof b, "; pause drained=%d discarded=%d kv_retire=%d",
                       st.pause_drained, st.pause_discarded, st.kv_retire);
+        dr += b;
+      }
+      if (planned_steps == 1) {
+        std::snprintf(b, sizeof b, "; resume rows=%d->%d", requested_rows, tot_rr);
         dr += b;
       }
     }

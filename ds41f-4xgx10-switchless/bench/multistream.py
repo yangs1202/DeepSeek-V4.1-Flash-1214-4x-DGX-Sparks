@@ -6,6 +6,11 @@ decode rate, the total over the wall from the first submit to the last end and o
 stream was decoding in, and, with --log, the engine's batch lines that came during the run
 ("serve: batch of N: ... drafts: ..."), summed.
 
+In --out, log.step_ms_median is null if no batch ran multiple steps.
+log.single_step_elapsed_ms_median covers actual one-step runs when present.
+Resume counts cover only marked, planned one-step runs, including runs
+that also needed a KV retirement step.
+
   python3 bench/multistream.py --url http://127.0.0.1:8888/v1 --key-file F --model M --streams 1,2,3,4
   python3 bench/multistream.py --socket /tmp/dsgb10-engine.sock --streams 2,4 --log ~/dsgb10/logs/dsgb10_rank.0.log
 """
@@ -117,7 +122,8 @@ class LogTail:
         for line in data.decode('utf-8', 'replace').splitlines():
             m = BATCH_RE.search(line)
             if m:
-                out.append(m.groups())
+                resume = re.search(r'; resume rows=(\d+)->(\d+)$', line)
+                out.append(m.groups() + (resume.groups() if resume else (None, None)))
         return out
 
     def report(self, verbose):
@@ -126,11 +132,27 @@ class LogTail:
             print('  engine log: no batch lines came during the run')
             return {}
         steps = sum(int(b[1]) for b in bs)
-        med = statistics.median(float(b[3]) for b in bs)
+        # The engine has no inter-step interval for a one-step run. Its
+        # elapsed time includes launch and drain, so report it separately.
+        intervals = [float(b[3]) for b in bs if int(b[1]) > 1]
+        single = [float(b[2]) for b in bs if int(b[1]) == 1]
+        med = statistics.median(intervals) if intervals else None
         d = [b for b in bs if b[4] is not None]
-        line = '  engine log: %d batch run(s) of %s request(s), %d steps, %.2f ms a step (median of the runs\' medians)' % (
-            len(bs), '/'.join(sorted({b[0] for b in bs})), steps, med)
+        line = '  engine log: %d batch run(s) of %s request(s), %d steps' % (
+            len(bs), '/'.join(sorted({b[0] for b in bs})), steps)
         res = dict(batches=len(bs), steps=steps, step_ms_median=med)
+        if intervals:
+            line += '; %.2f ms between steps (median of %d run medians)' % (med, len(intervals))
+        if single:
+            elapsed = statistics.median(single)
+            line += '; %.2f ms elapsed (median of %d one-step runs)' % (elapsed, len(single))
+            res.update(single_step_runs=len(single), single_step_elapsed_ms_median=elapsed)
+        resume = [(int(b[8]), int(b[9])) for b in d if b[8] is not None]
+        if resume:
+            clipped = sum(before - after for before, after in resume)
+            line += '; %d resume rows clipped over %d planned one-step runs' % (clipped, len(resume))
+            res.update(resume_runs=len(resume), resume_rows_clipped=clipped,
+                       resume_runs_clipped=sum(before > after for before, after in resume))
         if d:
             ds = sum(int(b[1]) for b in d)
             tps = sum(float(b[4]) * int(b[1]) for b in d) / max(1, ds)
@@ -142,8 +164,9 @@ class LogTail:
         print(line)
         if verbose:
             for b in bs:
-                print('    batch of %s: %s steps, %s ms a step%s' % (
-                    b[0], b[1], b[3], '' if b[4] is None else '; %s tokens, %s rows per step, %s of %s accepted' % b[4:]))
+                timing = b[3] + ' ms between steps' if int(b[1]) > 1 else b[2] + ' ms elapsed'
+                print('    batch of %s: %s steps, %s%s' % (
+                    b[0], b[1], timing, '' if b[4] is None else '; %s tokens, %s rows per step, %s of %s accepted' % b[4:8]))
         return res
 
 

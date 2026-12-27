@@ -1,4 +1,6 @@
 """Run with python3 -B bench/test_step_logs.py."""
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 import subprocess
 import sys
@@ -6,6 +8,7 @@ import tempfile
 import unittest
 
 import editbench
+import multistream
 
 STEPMS = Path(__file__).resolve().parents[1] / "tools/stack4/stepms.py"
 
@@ -26,6 +29,43 @@ class StepLogs(unittest.TestCase):
 
     def stepms(self, *args):
         return subprocess.check_output([sys.executable, "-B", STEPMS, self.log, *args], text=True)
+
+    def test_batch_resume(self):
+        tail = multistream.LogTail(str(self.log))
+        one = ("serve: batch of 3: 1 steps in 42.0 ms, 0.00 ms a step (median); req, tokens, end: "
+               "1 2 paused, 2 1 paused, 3 2 paused; drafts: 5.00 tokens and 6.00 rows per step, "
+               "2 of 3 drafts accepted; GPU ms by rows:")
+        self.log.write_text(one + "\n" + one + "; resume rows=10->6\n" +
+                            one + "; pause drained=1 discarded=0 kv_retire=0; resume rows=6->6\n")
+        out = StringIO()
+        with redirect_stdout(out):
+            r = tail.report(True)
+        self.assertIsNone(r["step_ms_median"])
+        self.assertEqual((r["single_step_runs"], r["single_step_elapsed_ms_median"]), (3, 42.0))
+        self.assertEqual((r["resume_runs"], r["resume_runs_clipped"], r["resume_rows_clipped"]), (2, 1, 4))
+        self.assertEqual((r["accepted"], r["verified"]), (6, 9))
+        self.assertNotIn("0.00 ms a step", out.getvalue())
+
+    def test_batch_mixed_legacy(self):
+        tail = multistream.LogTail(str(self.log))
+        self.log.write_text("serve: batch of 2: 1 steps in 31.0 ms, 0.00 ms a step (median)\n"
+                            "serve: batch of 2: 1 steps in 35.0 ms, 0.00 ms a step (median)\n"
+                            "serve: batch of 2: 3 steps in 98.1 ms, 30.12 ms a step (median)\n")
+        with redirect_stdout(StringIO()):
+            r = tail.report(True)
+        self.assertEqual(r["step_ms_median"], 30.12)
+        self.assertEqual(r["single_step_elapsed_ms_median"], 33.0)
+        self.assertNotIn("resume_runs", r)
+
+    def test_batch_planned_one_with_retirement(self):
+        tail = multistream.LogTail(str(self.log))
+        self.log.write_text("serve: batch of 2: 2 steps in 58.0 ms, 21.00 ms a step (median); "
+                            "drafts: 1.50 tokens and 2.50 rows per step, 1 of 2 drafts accepted; "
+                            "GPU ms by rows:; pause drained=0 discarded=0 kv_retire=1; resume rows=6->4\n")
+        with redirect_stdout(StringIO()):
+            r = tail.report(False)
+        self.assertEqual((r["step_ms_median"], r["resume_rows_clipped"]), (21.0, 2))
+        self.assertNotIn("single_step_runs", r)
 
     def test_current(self):
         how = ["cold", "live", "end", "snapshot"]
