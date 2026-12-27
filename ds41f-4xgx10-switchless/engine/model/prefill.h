@@ -19,6 +19,22 @@ inline uint8_t* snap_sc(uint8_t* b, int L) { return b + kLayers * kSnapKv + L * 
 // rows past M are padding.
 inline int q_rows(int M) { return ((M + kRanks - 1) / kRanks + 7) & ~7; }
 
+inline bool strided_index(int L, int M) { return L < 20 && !reindex(L) && M >= 512; }
+inline bool token_owner_attn(bool enabled, int L, int M, int win_lo) {
+  return enabled && L < 20 && win_lo < 0 && M >= 64;
+}
+
+// Restore only rows read by attention, retaining their chunk-relative offsets.
+struct IndexRows {
+  int first, count;
+  static IndexRows plan(bool toa, int M, int r0, int n) {
+    return toa ? IndexRows{r0, n} : IndexRows{0, M};
+  }
+  __host__ __device__ static int source(int row, int Q) {
+    return (row & (kRanks - 1)) * Q + row / kRanks;
+  }
+};
+
 // In TOA, queries read this owner's keys and at most kWindow-1 preceding rows.
 // Replicate each owner's tail for those reads and the full ring writeback.
 // Replicate interior snapshot windows at the same offsets in every owner.

@@ -13,6 +13,7 @@
 #include "model/spec_batch.h"
 #include "model/v18_flags.h"
 #include "server/copy.h"
+#include "server/weave.h"
 
 using namespace model;
 using namespace model::ops;
@@ -87,6 +88,71 @@ void check_copy() {
   }
 }
 
+void check_prefill_transitions() {
+  // TOA starts before strided indexing.
+  for (int M : {63, 64, 65, 511})
+    check(detail::token_owner_attn(true, 2, M, -1) == (M >= 64) &&
+              !detail::token_owner_attn(false, 2, M, -1) && !detail::strided_index(2, M),
+          "index: independent TOA threshold", M);
+
+  // Leaving a full CED replay at the tail can take the first chunk below the stride threshold.
+  const int chunks[][2] = {{512, 512}, {513, 385}, {639, 511}, {640, 512}};
+  for (const auto& [rem, expected] : chunks) {
+    const int M = srv::weave::ced_chunk_rows(rem, 512, detail::kReplay);
+    check(M == expected && detail::token_owner_attn(true, 2, M, -1) &&
+              detail::strided_index(2, M) == (expected == 512),
+          "index: stride after CED tail adjustment", rem);
+  }
+
+  // At 585 rows the second slice must pass the Engram boundary at L14 before yielding.
+  uint64_t mask = 0;
+  for (int L = 0; L < kLayers; ++L)
+    if (engram_layer(L)) mask |= uint64_t(1) << L;
+  for (int M : {585, 586}) {
+    const int next = srv::weave::slice_end(true, false, 0, M, 20, mask);
+    const int end = srv::weave::slice_end(true, false, next, M, 20, mask);
+    check(next == (M == 585 ? 7 : 6) && index_source(next) == 2 &&
+              end == (M == 585 ? 15 : 12) && index_source(end) == (M == 585 ? 14 : 8),
+          "index: source layer after each slice", M);
+  }
+}
+
+// A layer resumed after its index source must read only the rows that source restored.
+void check_index_rows() {
+  using detail::IndexRows;
+  // With scratch reuse only the latest top-k survives. Without it the last slot stages the gather.
+  int live = -1;
+  for (int L = 2; L < 20; ++L) {
+    if (idx_src(L)) live = L;
+    check(index_source(L) == live && live >= 2, "index: encoder consumes the live top-k", L);
+    check(idx_slot(live) >= 0 && idx_slot(live) < kIdxSlots - 1, "index: encoder slot outside gather staging", L);
+  }
+  for (int M : {1, 65, 511, 512, 513, 543, 4096, 4097, 9502, 16384}) {
+    const int Q = detail::q_rows(M);
+    for (int rank = 0; rank < kRanks; ++rank) {
+      // Invert k_idx_gather, including each half's padded AllGather pitch.
+      for (int i = 0; i * kRanks + rank < M; ++i)
+        check(IndexRows::source(i * kRanks + rank, Q) == rank * Q + i, "index: strided gather inverse", M);
+      const int r0 = rank * Q, n = std::clamp(M - r0, 0, Q);
+      for (int L = 2; L < kLayers; ++L) {
+        const int src = index_source(L);
+        const bool stride = detail::strided_index(src, M);
+        check(stride == (L < 20 && M >= 512) && (!stride || n > 0), "index: nonempty strided launch", M);
+        if (!stride) continue;
+        auto verify = [&](bool enabled, int win_lo, bool local) {
+          const auto rows = IndexRows::plan(detail::token_owner_attn(enabled, src, M, win_lo), M, r0, n);
+          check(detail::token_owner_attn(enabled, L, M, win_lo) == local &&
+                    rows.first == (local ? r0 : 0) && rows.count == (local ? n : M),
+                "index: restore exactly the consumer's rows", L);
+        };
+        verify(true, -1, true);
+        verify(false, -1, false);
+        verify(true, 0, false);
+      }
+    }
+  }
+}
+
 // Exercise the actual in-place gather descriptors without launching a collective.
 // Every remote window read, snapshot and ring writeback must see the same rows
 // as a full gather. Deliberately include positions straddling owner boundaries.
@@ -142,6 +208,8 @@ void check_swa() {
 }  // namespace
 
 int main() {
+  check_prefill_transitions();
+  check_index_rows();
   check_swa();
   check_copy();
   constexpr int kIters = 20000;
