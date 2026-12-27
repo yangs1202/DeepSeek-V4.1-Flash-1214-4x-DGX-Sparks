@@ -88,6 +88,35 @@ struct FairBudget {
   }
 };
 
+// One decoder can encounter many short reads. Keep the cadence and charge on
+// the flight, not the slice owner. A long read also has its own cap in case
+// its competing decoder changes. The final step can overrun its estimate.
+struct DecodeBudget {
+  static constexpr uint64_t limit_us = 2000000;
+  uint64_t spent_us = 0;
+  unsigned turns = 0, extras = 0;
+
+  bool allow(const FairBudget& read, uint64_t read_spent_us, bool short_read,
+             uint64_t paused_us, uint64_t first_us) {
+    // Count only contested turns. Do not bank missed opportunities.
+    if (++turns % 4 || !first_us || !read.decode_us) return false;
+    const uint64_t cost = std::max<uint64_t>(first_us, read.decode_us);
+    // Ignore pauses shorter than a quarter of a step.
+    if (cost > limit_us || paused_us < (cost + 3) / 4 ||
+        uint64_t(read.guard_us) + read.age_us + cost > read.target_us) return false;
+    // A small suffix can finish in a handful of slices. Even during a
+    // stream of such reads, charge at most one extension to each one.
+    return (!short_read || !read_spent_us) && read_spent_us <= limit_us - cost && spent_us <= limit_us - cost;
+  }
+
+  void charge(uint64_t& read_spent_us, uint64_t elapsed_us) {
+    ++extras;
+    const uint64_t cost = std::max<uint64_t>(1, elapsed_us);
+    spent_us += cost;
+    read_spent_us += cost;
+  }
+};
+
 // Keep odd picks for short requests and every fourth pick for the original
 // FIFO rule. On the intervening even picks use elapsed wait, not total age.
 template <class It>

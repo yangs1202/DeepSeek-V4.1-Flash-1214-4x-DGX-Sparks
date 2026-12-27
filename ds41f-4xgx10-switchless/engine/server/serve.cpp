@@ -566,6 +566,7 @@ struct Flight {
   double last_token_enqueue_s = 0.0;  // wall-clock timestamp of last token frame enqueued to frontend
   double paused_s = 0, resume_s = 0, dec_s = 0;  // waiting in turn, resuming (to each first token), decoding
   uint64_t prefill_wait_us = 0;
+  weave::DecodeBudget decode_budget;
   fe::SchedulerStats stats() const { return {prefill_wait_us, us(paused_s), (uint32_t)tu.chunks, tu.tail_pairs}; }
   int slices = 0, decoded = 0, batched = 0;  // runs; tokens decoded, of them in batches
   DecodeEnd de;                      // the slices' drafts, summed
@@ -607,6 +608,7 @@ struct Read : weave::Entry {
   float ops_gpu_ms = 0;       // its state operations' GPU time, read when another read took the marks
   double t_chunk = 0, idle_s = 0;  // when its last chunk ended; the time between its chunks, summed
   uint32_t pair_us_per_row = 8;  // initial TP4 estimate, updated from full-width encoder slices
+  uint64_t extra_decode_us = 0;
   bool replay_pending = false;     // CED encoder finished at n; awaiting separate replay-only phase
   bool replay_done = false;        // sampling phase completed (distinguishes cancel-before-replay from done)
   bool end_snap = false;           // endpoint snapshot at n was requested in encoder phase
@@ -2431,6 +2433,40 @@ class Server {
     return why;
   }
 
+  // Check again *after* the normal one-step pause. Do not prelaunch a
+  // second step across a cancellation, admission or long first step.
+  uint32_t decode_solo(Flight& f, bool turns, int steps) {
+    static const bool on = std::getenv("DSGB10_PF_DECODE_BUDGET") &&
+                           std::strcmp(std::getenv("DSGB10_PF_DECODE_BUDGET"), "1") == 0;
+    if (!on || steps != 1 || !owner_.active || !owner_.ced || owner_.pair || owner_.replay ||
+        owner_.cancelled || pending_replay_serial_ || !deadline_.pending || !rot_.empty() ||
+        !fair_weave() || !o_.spec || !m_.spec())
+      return decode_one(f, turns, steps);
+
+    const double start = now_s();
+    const auto why = decode_one(f, turns, steps);
+    if (why != kPaused || g_stop || f.last_token_enqueue_s < start || Io::cancelled(f.rq) ||
+        pending_admission() || (int)f.out.size() >= (int)f.rq.h.max_new_tokens)
+      return why;
+    const double now = now_s();
+    Read* read = nullptr;
+    for (Read& r : reads_) {
+      if (r.serial == owner_.serial) read = &r;
+      else if (now - r.t_chunk >= 2e-6 * pf_target_us()) return why;
+    }
+    if (!read || read->resume || read->owns_images || Io::cancelled(read->f.rq)) return why;
+    // Here the clock starts at the *end* of the last prefill slice. Reserve
+    // the slower of the measured first step and the solo cost estimate.
+    const auto budget = fair_budget(now, read->t_chunk, 1);
+    if (!f.decode_budget.allow(budget, read->extra_decode_us, read->n - read->q <= 2048,
+                               us(start - f.t_paused), us(now - start)))
+      return why;
+    deadline_.oldest_enqueue_s = f.last_token_enqueue_s;
+    const auto result = decode_one(f, turns, 1);
+    f.decode_budget.charge(read->extra_decode_us, us(now_s() - now));
+    return result;
+  }
+
   // A run: the requests at the front of the turns, as many as there are slots, each with its session live
   // in its slot (one that lost its slot resumes first, in a slot taken from a request further back), decode
   // together (batch_loop, a row of each per step) or one alone (the speculative loop, with drafts). Each runs
@@ -2504,7 +2540,7 @@ class Server {
                                   ? std::clamp((int)std::lround((double)o_.weave_ms / est_step), 1, 6)
                               : grace_until_ > 0 ? 2
                                                  : 0;
-    if (fl.size() == 1) why[0] = decode_one(fl[0], turns, planned_steps);
+    if (fl.size() == 1) why[0] = decode_solo(fl[0], turns, planned_steps);
     else decode_batch(fl, turns, why, planned_steps);
     last_decode_out_s_ = now_s();
     deadline_.pending = false;
@@ -3097,6 +3133,9 @@ class Server {
                 f.decoded / std::max(1e-9, t_dec),
                 why == fe::kStop ? "stop" : why == fe::kLength ? "length" : why == fe::kCancelled ? "cancelled" : "context",
                 m_.state_bytes() / 1048576.0, S ? (int)S->hist.size() : 0, si.bytes / 1048576.0, si.snaps.size(), sl);
+    if (f.decode_budget.extras)
+      std::printf("serve: req %llu extra decode steps: %u in %.1f ms\n", (unsigned long long)h.req_id,
+                  f.decode_budget.extras, 1e-3 * f.decode_budget.spent_us);
     const Turn& u = f.tu;
     std::printf("serve: req %llu turn: state ops %.1f ms (GPU %.1f), %d chunks: layers 0-19 %.1f ms, replay %.1f ms, "
                 "head %.1f ms, draft windows %.1f ms, rows %.1f ms; first token to decode %.1f ms, first decode step "
