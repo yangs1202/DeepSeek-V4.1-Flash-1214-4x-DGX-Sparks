@@ -212,6 +212,7 @@ pub struct Tokenizer {
     id_bytes: Vec<Box<[u8]>>,
     added_raw: Trie,
     added_norm: Trie,
+    max_added_len: usize,
     special: Vec<bool>,
     token_ids: HashMap<String, u32>,
 }
@@ -326,7 +327,8 @@ impl Tokenizer {
             let iab = *j.model.vocab.get(&ab).ok_or_else(|| format!("merge result {ab:?} not in vocab"))?;
             merges.entry(pair_key(ia, ib)).or_insert((rank as u32, iab));
         }
-        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, token_ids })
+        let max_added_len = j.added_tokens.iter().map(|t| t.content.len()).max().unwrap_or(0);
+        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, max_added_len, special, token_ids })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -507,7 +509,7 @@ impl Tokenizer {
                 if b[i] == b'\n' {
                     let nb = b[i + 1];
                     let ws = matches!(nb, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) || nb >= 0x80;
-                    if !ws && self.cut_is_safe(text, i + 1) {
+                    if !ws && self.cut_is_safe(text, i + 1, 64) {
                         found = Some(i + 1);
                         break;
                     }
@@ -537,11 +539,11 @@ impl Tokenizer {
     }
 
     /// A cut is safe if no added token spans it.
-    fn cut_is_safe(&self, text: &str, cut: usize) -> bool {
+    fn cut_is_safe(&self, text: &str, cut: usize, lookback: usize) -> bool {
         // Added tokens are at most a few dozen bytes; check whether one starting shortly before the
         // cut would cross it.
         let b = text.as_bytes();
-        let lo = cut.saturating_sub(64);
+        let lo = cut.saturating_sub(lookback);
         for start in lo..cut {
             for trie in [&self.added_raw, &self.added_norm] {
                 if trie.first[b[start] as usize] {
@@ -718,6 +720,25 @@ impl Tokenizer {
         spans.into_inner()
     }
 
+    /// Added-token edges at or before `shared`, latest first. Usually the last turn marker
+    /// suffices. Only split where neither pass can cross, and defer the earlier part until needed.
+    pub(crate) fn added_edges<'a>(&'a self, text: &'a str, shared: usize) -> impl Iterator<Item = usize> + 'a {
+        // Skip a long plain tail, including starts at shared itself in the search.
+        let last = text.as_bytes()[..(shared + 1).min(text.len())].iter()
+            .rposition(|&b| self.added_raw.first[b as usize] || self.added_norm.first[b as usize]).unwrap_or(0);
+        // Stay on the ordinary full scan for short prefixes. Bound retries on overlapping tokens.
+        let near = text.floor_char_boundary(last.saturating_sub(256));
+        let start = text[..near].char_indices().rev().take(64)
+            .map(|(i, _)| i).find(|&i| self.cut_is_safe(text, i, self.max_added_len)).unwrap_or(0);
+        // A normalized token starting at last can be interrupted by a raw token whose
+        // own longest match extends another token length beyond it.
+        let end = text.ceil_char_boundary((last + 2 * self.max_added_len).min(text.len()));
+        [start..end, 0..start].into_iter().filter(|r| !r.is_empty()).flat_map(move |r| {
+            let offset = r.start;
+            self.added_spans(&text[r]).into_iter().rev().flat_map(move |(a, e)| [offset + e, offset + a])
+        }).filter(move |&p| p <= shared)
+    }
+
     /// Bytes of a token sequence (added tokens as their text).
     pub fn decode_bytes(&self, ids: &[u32]) -> Vec<u8> {
         let mut v = Vec::new();
@@ -765,6 +786,35 @@ mod prompt_tests {
             "model": {"type": "BPE", "vocab": vocab, "merges": ["a b"]},
             "added_tokens": [{"id": 257, "content": USER_SP, "special": true, "normalized": false}]
         }).to_string()).unwrap()
+    }
+
+    #[test]
+    fn reverse_edges_match_both_added_token_passes_at_every_cut() {
+        let vocab: HashMap<_, _> = bytes_to_unicode().into_iter().enumerate()
+            .map(|(id, ch)| (ch.to_string(), id)).collect();
+        let long = format!("<{}>", "a".repeat(96));
+        let tok = Tokenizer::from_json(&serde_json::json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "added_tokens": [
+                {"id": 256, "content": "<x>", "special": true, "normalized": false},
+                {"id": 257, "content": "<x>한", "special": true, "normalized": false},
+                {"id": 258, "content": "한<x>", "special": false, "normalized": true},
+                {"id": 259, "content": "한글", "special": false, "normalized": true},
+                {"id": 260, "content": long, "special": true, "normalized": false},
+                {"id": 261, "content": "한<", "special": false, "normalized": true}
+            ]
+        }).to_string()).unwrap();
+        // At the start of the last 한, the raw token after it must suppress the normalized
+        // 한< match even though its closing > lies beyond one token length of lookahead.
+        let text = format!("한<x>한글{long}{}한글<x>한{}<x> 한{long}", "🌏".repeat(60), "z".repeat(300));
+        let spans = tok.added_spans(&text);
+        for shared in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+            let expected: Vec<_> = spans.iter().rev().flat_map(|&(a, e)| [e, a]).filter(|&p| p <= shared).collect();
+            assert_eq!(tok.added_edges(&text, shared).collect::<Vec<_>>(), expected, "shared={shared}");
+        }
+        // The unknown marker puts the first split inside the normalized token 한글.
+        let text = format!("한글{}<unknown>", "z".repeat(256));
+        assert_eq!(tok.added_edges(&text, text.len()).collect::<Vec<_>>(), ["한글".len(), 0]);
     }
 
     #[test]
