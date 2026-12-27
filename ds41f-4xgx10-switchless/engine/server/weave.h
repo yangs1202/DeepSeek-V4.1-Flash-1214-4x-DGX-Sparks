@@ -46,12 +46,14 @@ constexpr int slice_end(bool ced, bool replay, int begin, int rows, int end_laye
   return end;
 }
 
+constexpr bool tail_rows(int rows) { return rows >= 2049 && rows <= 3072; }
+
 // Last CED encoder chunk of a multi-chunk read. Only join two single-layer
 // slices, reserving time for the pending decode and keeping Engram pairs intact.
 constexpr int tail_slice_end(int begin, int rows, int end_layer, uint64_t no_yield_mask,
                              uint32_t budget_us, uint32_t age_us, uint32_t decode_us, uint32_t pair_us) {
   const int first = slice_end(true, false, begin, rows, end_layer, no_yield_mask);
-  if (rows < 2049 || rows > 3072 || first != begin + 1 || first == end_layer ||
+  if (!tail_rows(rows) || first != begin + 1 || first == end_layer ||
       !budget_us || !decode_us || !pair_us || uint64_t(age_us) + decode_us + pair_us > budget_us)
     return first;
   const int second = slice_end(true, false, first, rows, end_layer, no_yield_mask);

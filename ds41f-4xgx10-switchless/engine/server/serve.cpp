@@ -62,6 +62,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -1195,6 +1196,10 @@ class Server {
     static const bool on = !std::getenv("DSGB10_PF_DEADLINE") || std::atoi(std::getenv("DSGB10_PF_DEADLINE")) != 0;
     return on;
   }
+  static bool pf_tail_pair_on() {
+    static const bool on = std::getenv("DSGB10_PF_TAIL_PAIR") && std::strcmp(std::getenv("DSGB10_PF_TAIL_PAIR"), "1") == 0;
+    return on;
+  }
   static bool pf_due_first_on() {
     static const bool on = !std::getenv("DSGB10_PF_DUE_FIRST") || std::atoi(std::getenv("DSGB10_PF_DUE_FIRST")) != 0;
     return on;
@@ -1759,6 +1764,24 @@ class Server {
     return true;
   }
 
+  // Match the single-step speculative decoder. Without a measured cost and
+  // a token timestamp for every live flight, keep the original boundary.
+  int tail_end(int normal, double oldest) const {
+    if (!owner_.pair_us || rot_.empty() || rot_.size() > 2 || !m_.spec()) return normal;
+    const int bs = (int)rot_.size();
+    if (bs == 2 && (m_.spec_batch_rows() < 4 || m_.spec_batch_entries() < 2)) return normal;
+    for (const Flight& d : rot_)
+      if (d.last_token_enqueue_s <= 0) return normal;
+    const double step_ms = bs == 1 ? weave_step_ms_[1] : weave_step_ms_first_[bs];
+    const uint32_t budget = pf_target_us() > pf_guard_us() ? pf_target_us() - pf_guard_us() : 0;
+    const double age = 1e6 * (now_s() - oldest);
+    if (!(step_ms > 0 && age >= 0 && age < budget)) return normal;
+    const uint32_t decode = std::max((uint32_t)std::ceil(1e3 * step_ms),
+                                     model::batch_tail_us(bs, model::ops::spec_body(bs) + 1));
+    return weave::tail_slice_end(owner_.next_layer, owner_.rows, owner_.end_layer, kEngramNoYieldMask,
+                                 budget, (uint32_t)std::ceil(age), decode, owner_.pair_us);
+  }
+
   // Execute one layer slice of the currently owned interruptible prefill piece.
   // Returns true when the read itself is finished (sampled, or finished-on-cancel) and ready to settle().
   bool step_owner(Read& r, bool draining_stop) {
@@ -1772,13 +1795,17 @@ class Server {
     Turn& tu = r.tu();
     r.idle_s += now_s() - r.t_chunk;
     const int lbeg = owner_.next_layer;
-    const int lend = draining_stop ? owner_.end_layer
-                                   : weave::slice_end(owner_.ced, owner_.replay, lbeg, owner_.rows, owner_.end_layer, kEngramNoYieldMask);
+    int lend = draining_stop ? owner_.end_layer
+                             : weave::slice_end(owner_.ced, owner_.replay, lbeg, owner_.rows, owner_.end_layer, kEngramNoYieldMask);
+    const bool tail = model::kRanks == 4 && pf_tail_pair_on() && !draining_stop && !owner_.cancelled &&
+                      owner_.ced && !owner_.replay && owner_.split_replay && !r.resume && owner_.pos > r.q &&
+                      weave::tail_rows(owner_.rows) && o_.spec && pf_deadline_on() && pf_due_first_on();
     if (!draining_stop && !rot_.empty() && pf_deadline_on()) {
       const double old = oldest_live_decode_enqueue_s();
       if (old > 0.0) {
         deadline_.pending = true;
         deadline_.oldest_enqueue_s = old;
+        if (tail) lend = tail_end(lend, old);
       }
     }
     const bool first_slice = owner_.replay ? (lbeg == 20) : (lbeg == 0);
@@ -1803,7 +1830,7 @@ class Server {
       c.next = (last_slice && !owner_.cancelled) ? owner_.next_rows : 0;
     }
     const bool sl_trace = gap_trace_lvl() > 0;
-    const double t_sl0 = sl_trace ? now_s() : 0.0;
+    const double t_sl0 = (sl_trace || tail) ? now_s() : 0.0;
     uint64_t k = ~0ull;
     {
       WatchdogGuard wd_guard(wd_);
@@ -1827,8 +1854,14 @@ class Server {
         }
       }
     }
+    const double sl_ms = (sl_trace || tail) ? (now_s() - t_sl0) * 1e3 : 0.0;
+    if (tail && !last_slice) {
+      // The initial Engram pair [0,2) seeds this chunk's estimate. Retain
+      // the slowest observed cost normalized to two layers until owner reset.
+      const double us = 2e3 * sl_ms / (lend - lbeg);
+      owner_.pair_us = std::max(owner_.pair_us, (uint32_t)std::ceil(std::min<double>(UINT32_MAX, us)));
+    }
     if (sl_trace) {
-      const double sl_ms = (now_s() - t_sl0) * 1e3;
       int compat = 0;
       const int cr_lim = active_chunk_rows(!rot_.empty());
       for (const Read& qrd : reads_) {
@@ -3036,6 +3069,7 @@ class Server {
     int pos = 0;
     int rows = 0;
     int rows2 = 0;
+    uint32_t pair_us = 0;
     int next_rows = 0;
     int next_layer = 0;
     int end_layer = 0;
