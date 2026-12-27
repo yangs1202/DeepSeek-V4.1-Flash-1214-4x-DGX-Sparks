@@ -351,9 +351,43 @@ static bool slice_boundaries() {
   return true;
 }
 
+static bool tail_slices() {
+  using namespace srv::weave;
+  constexpr uint64_t kMask = (1ull << 1) | (1ull << 14);
+  for (int rows : {2049, 3072}) {
+    int baseline = 0, paired = 0;
+    for (int l = 0; l < 20; ++baseline) {
+      const int normal = slice_end(true, false, l, rows, 20, kMask);
+      if (normal <= l || tail_slice_end(l, rows, 20, kMask, 100, 11, 40, 50) != normal) return false;
+      l = normal;
+    }
+    for (int l = 0; l < 20; ++paired) {
+      const int next = tail_slice_end(l, rows, 20, kMask, 100, 10, 40, 50);
+      if (next <= l || next > l + 2 || next > 20 || ((kMask >> next) & 1u)) return false;
+      l = next;
+    }
+    if (baseline != 18 || paired != 11) return false;
+  }
+  for (int rows : {0, 512, 2048, 3073, 4096})
+    if (tail_slice_end(2, rows, 20, kMask, 100, 0, 40, 50) != slice_end(true, false, 2, rows, 20, kMask))
+      return false;
+  if (tail_slice_end(2, 2500, 20, kMask, 0, 0, 40, 50) != 3 ||
+      tail_slice_end(2, 2500, 20, kMask, 100, 0, 0, 50) != 3 ||
+      tail_slice_end(2, 2500, 20, kMask, 100, 0, 40, 0) != 3 ||
+      tail_slice_end(2, 2500, 20, kMask, 100, UINT32_MAX, 40, 50) != 3) return false;
+  // Slack changes between slices. A masked second boundary must not extend a pair to three layers.
+  return tail_slice_end(2, 2500, 20, kMask, 100, 0, 40, 50) == 4 &&
+         tail_slice_end(4, 2500, 20, kMask, 100, 11, 40, 50) == 5 &&
+         tail_slice_end(5, 2500, 20, kMask, 100, 9, 40, 50) == 7 &&
+         tail_slice_end(12, 2500, 20, kMask, 100, 0, 40, 50) == 13 &&
+         tail_slice_end(13, 2500, 20, kMask, 100, 0, 40, 50) == 15 &&
+         tail_slice_end(19, 2500, 20, kMask, 100, 0, 40, 50) == 20;
+}
+
 int main() {
   if (!local_pair_rewind()) return std::printf("local_pair_rewind failed\n"), 1;
   if (!slice_boundaries()) return std::printf("slice_boundaries failed\n"), 1;
+  if (!tail_slices()) return std::printf("tail_slices failed\n"), 1;
   if (!image_turns()) return std::printf("image restart boundary failed\n"), 1;
   if (!turns()) return std::printf("turns: a turn cut into runs does not end at its tokens\n"), 1;
   if (!ced_boundaries()) return std::printf("ced_boundaries: CED chunking triggered pc.more or out-of-range rows\n"), 1;
