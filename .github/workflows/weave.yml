@@ -11,6 +11,10 @@ on:
       - 'ds41f-4xgx10-switchless/engine/model/model.cu'
       - 'ds41f-4xgx10-switchless/engine/model/tests/swa_cover_test.py'
       - 'ds41f-4xgx10-switchless/engine/comm/collectives.h'
+      - 'ds41f-4xgx10-switchless/bench/editbench.py'
+      - 'ds41f-4xgx10-switchless/bench/multistream.py'
+      - 'ds41f-4xgx10-switchless/bench/test_step_logs.py'
+      - 'ds41f-4xgx10-switchless/tools/stack4/stepms.py'
       - '.github/workflows/weave.yml'
 
 permissions:
@@ -24,6 +28,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Check wide decode log parsing
+        run: python3 -B ds41f-4xgx10-switchless/bench/test_step_logs.py
       - name: Check prefill scheduling and decode budgets
         working-directory: ds41f-4xgx10-switchless/engine
         run: |

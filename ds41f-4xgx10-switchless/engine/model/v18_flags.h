@@ -257,6 +257,20 @@ inline bool tp8_dmr_ef5() {
   return on;
 }
 
+// The regular batch graph can also run a 64-row body. Tune only the exact solo copy body.
+inline bool exact64_mt2_enabled() {
+  static const bool on = [] {
+    if (kRanks != 4 || !v18_on()) return false;
+    const char* v = std::getenv("DSGB10_EXACT64_MT2");
+    return v && v[0] == '1' && v[1] == '\0';
+  }();
+  return on;
+}
+
+inline bool exact64_mt2(bool exact_solo_body, int rows) {
+  return exact_solo_body && rows == 64 && exact64_mt2_enabled();
+}
+
 // Reserve switches (default off unless calibrated / promoted).
 inline bool tp8_pair_cost_v18() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_PAIR_COST", false);
@@ -283,6 +297,7 @@ inline uint32_t v18_config_flags() {
   if (tp8_cost_v18()) f |= (1u << 9);
   if (pf_dmr_discard()) f |= (1u << 10);
   if (tp8_dmr_ef5()) f |= (1u << 11);
+  if (exact64_mt2_enabled()) f |= (1u << 16);
   // bit 12 reserved (0; HQ_EF cp.async L2::cache_hint rejected on sm_121a)
   if (tp8_pair_cost_v18()) f |= (1u << 13);
   if (tp8_ar_wide_v18()) f |= (1u << 14);

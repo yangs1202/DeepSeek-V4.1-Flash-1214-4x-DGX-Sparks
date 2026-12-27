@@ -23,8 +23,9 @@ upstream 대비 수정한 것:
 
 | 커밋 | 파일 | 내용 |
 |---|---|---|
-| `perf(engine): cover TP4 SWA windows within the gather segment budget` | `engine/model/prefill.h`, `prefill.cu`, `model.cu` | TP4 프리필에서 SWA 전송 구간 수가 한도를 넘으면 가장 가까운 구간부터 합친다. `ENGINE_EXTRA_ARGS`에 `--setenv DSGB10_PF_SWA_COVER=1`을 추가하면 켜진다(기본 꺼짐). 7,124행 예제에서 rank별 KV 전송이 1,784행에서 1,240행으로 줄었다. 4대의 실제 처리 시간은 미검증이다. |
+| `fix(engine): report wide copy step timings and parse extended draft logs` | `ds41f-4xgx10-switchless/engine/server/serve.cpp`, `tools/stack4/stepms.py`, `bench/editbench.py`, `bench/multistream.py` | 단독 디코드에서 이미 측정한 8행 초과 복사 검증 단계의 GPU 시간도 출력한다. 기본 계측은 루프의 초기 단계와 마지막 단계를 제외한다. 분석 도구가 기존 로그와 6개 이상 후보 통계를 포함하는 확장 로그를 모두 읽도록 한다. 한 단계로 계획한 배치에서 재개 행 수 제한 전후를 기록하고, 한 단계 실행 시간과 여러 단계 사이의 간격을 나눠 집계한다. |
 | `perf(engine): budget mixed CED chunks and age waiting reads` | `ds41f-4xgx10-switchless/engine/server/serve.cpp`, `weave.h` | TP4에서 디코드 시간 예산으로 CED 청크 크기를 조절하고 오래 기다린 프리필에 우선권을 준다. 기본값은 꺼짐이다. [동작과 검증 방법](ds41f-4xgx10-switchless/docs/fair-weave.md) 참고. |
+| `perf(engine): cover TP4 SWA windows within the gather segment budget` | `engine/model/prefill.h`, `prefill.cu`, `model.cu` | TP4 프리필에서 SWA 전송 구간 수가 한도를 넘으면 가장 가까운 구간부터 합친다. `ENGINE_EXTRA_ARGS`에 `--setenv DSGB10_PF_SWA_COVER=1`을 추가하면 켜진다(기본 꺼짐). 7,124행 예제에서 rank별 KV 전송이 1,784행에서 1,240행으로 줄었다. 4대의 실제 처리 시간은 미검증이다. |
 | `feat(frontend): trace generation and scheduler timings with OpenTelemetry` | `ds41f-4xgx10-switchless/frontend/src/telemetry.rs`, `engine/server/serve.cpp`, [프로토콜](ds41f-4xgx10-switchless/docs/protocol.md) | OpenAI·Anthropic 생성 요청의 대기 시간과 디코드 통계를 선택적으로 수집한다. 기본값은 꺼짐이다. [OTel 운영 설정](ds41f-4xgx10-switchless/docs/tracing.md) 참고. |
 | `f114ab4` | `ds41f-4xgx10-switchless/frontend/src/encoding.rs`, `server.rs` | 모델이 tool call 한 건 안에서 같은 parameter 이름을 두 번 쓰면 호출 전체를 버리고 DSML 태그가 본문(content)으로 새던 문제. 호출은 유지하고 마지막 값을 쓴다. |
 | `c7ad0db` | `ds41f-4xgx10-switchless/frontend/src/session.rs` | 클라이언트가 이미 보낸 이미지를 다시 인코딩해 보내면(스크린샷 재압축 등) 그 세션의 prefix를 전혀 재사용하지 못하고 전체를 cold prefill하던 문제. 달라진 첫 이미지 직전까지는 재사용한다. |
@@ -41,6 +42,7 @@ upstream 대비 수정한 것:
 | `perf(frontend): skip impossible DSML matches while streaming` | `ds41f-4xgx10-switchless/frontend/src/encoding.rs` | 스트리밍 중 특수 토큰의 위치를 확인할 때 DSML 표식이 없는 구간은 검색을 건너뛴다. 다음 조각에서 도구 호출이 시작될 수 있는 접미사는 유지한다. |
 | `perf(frontend): search session cut points from the last added token` | `ds41f-4xgx10-switchless/frontend/src/session.rs`, `tokenizer/mod.rs` | 이미지 요청 등에서 공통 텍스트 끝에 가까운 제어 토큰 경계부터 확인한다. 재사용할 수 있는 경계를 찾으면 앞부분의 토큰 탐색을 생략한다. |
 | `perf(frontend): reuse 1214 prompt IDs through matching controls` | `ds41f-4xgx10-switchless/frontend/src/server.rs`, `session.rs`, `tokenizer/mod.rs` | 1214 텍스트 요청에서 마지막으로 완료된 적격 세션과 바이트 및 제어 토큰 구간이 일치하면 64 KiB 이상인 공통 부분의 마지막 제어 토큰까지 입력 ID를 재사용한다. 생성 ID는 제외하고 나머지만 토큰화한다. 저장 파일과 엔진의 KV 재사용 판정은 그대로 유지한다. |
+| `perf(engine): opt into MT2 for two exact 64-row copy projections` | `engine/model/model.cu`, `engine/model/v18_flags.h` | TP4의 단일 요청 64행 버킷(패딩 전 57~64행)에서 `wqa`+`wkv`와 Engram `e_wkv`에만 `mt=2`를 적용한다. 기본값은 꺼짐이다. `COPY_DRAFTS=1`의 기본 exact 설정(`DSGB10_EXACT_SOLO=136`, `DSGB10_WIDE_EXACT=95`)에서 `ENGINE_EXTRA_ARGS`에 `--setenv DSGB10_EXACT64_MT2=1`을 추가해 켠다. `DSGB10_V18=0`이면 꺼진다. |
 
 작업 규칙과 upstream 동기화 절차는 [AGENTS.md](AGENTS.md)에 있다.
 
