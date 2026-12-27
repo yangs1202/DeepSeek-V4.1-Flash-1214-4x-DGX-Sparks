@@ -800,10 +800,13 @@ mod prompt_tests {
                 {"id": 257, "content": "<x>한", "special": true, "normalized": false},
                 {"id": 258, "content": "한<x>", "special": false, "normalized": true},
                 {"id": 259, "content": "한글", "special": false, "normalized": true},
-                {"id": 260, "content": long, "special": true, "normalized": false}
+                {"id": 260, "content": long, "special": true, "normalized": false},
+                {"id": 261, "content": "한<", "special": false, "normalized": true}
             ]
         }).to_string()).unwrap();
-        let text = format!("한<x>한글{long}{}한글<x>한{}<x>", "🌏".repeat(60), "z".repeat(300));
+        // At the start of the last 한, the raw token after it must suppress the normalized
+        // 한< match even though its closing > lies beyond one token length of lookahead.
+        let text = format!("한<x>한글{long}{}한글<x>한{}<x> 한{long}", "🌏".repeat(60), "z".repeat(300));
         let spans = tok.added_spans(&text);
         for shared in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
             let expected: Vec<_> = spans.iter().rev().flat_map(|&(a, e)| [e, a]).filter(|&p| p <= shared).collect();
