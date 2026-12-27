@@ -22,6 +22,7 @@ const MIN_SHARED: usize = 64;
 /// A request continues a session in place when the shared text reaches this close to the end of
 /// the session's prompt; the encoding may rewrite the tail of the prompt (`<think>` → `</think>`).
 const PROMPT_SLACK: usize = 16;
+const TEMPLATE_MIN: usize = 64 * 1024;
 
 struct Session {
     text: String,
@@ -42,6 +43,7 @@ struct Session {
 
 /// Own the new history, then the replaced buffers until the caller releases the lock.
 pub(crate) struct FinishedSession {
+    pub(crate) controls: Option<Vec<(usize, usize)>>,
     text: String,
     ids: Vec<u32>,
     ends: Vec<usize>,
@@ -67,7 +69,7 @@ impl FinishedSession {
         }
         let (ends, at) = ends_of(&ids, &spans, tok);
         debug_assert_eq!(at, text.len());
-        Self { text, ids, ends, spans, prompt_len }
+        Self { controls: None, text, ids, ends, spans, prompt_len }
     }
 }
 
@@ -110,6 +112,8 @@ impl Plan {
 
 pub struct SessionTable {
     sessions: HashMap<u64, Session>,
+    // Only the last eligible prompt. Never persist template provenance or duplicate its text.
+    last_template: Option<(u64, Vec<(usize, usize)>)>,
     /// Refcounted reservations for fork parents that have been planned but not yet submitted.
     fork_pins: HashMap<u64, usize>,
     next_id: u64,
@@ -291,6 +295,7 @@ impl SessionTable {
     pub fn new(max_sessions: usize, max_tokens: usize) -> Self {
         SessionTable {
             sessions: HashMap::new(),
+            last_template: None,
             fork_pins: HashMap::new(),
             next_id: (unix_now() << 20).max(1),
             clock: 0,
@@ -432,6 +437,7 @@ impl SessionTable {
         self.next_id = self.next_id.max(next_id).max(got.keys().max().map_or(0, |m| m + 1));
         self.clock = self.clock.max(clock);
         self.sessions = got;
+        self.last_template = None;
         let _ = self.evict(0, 0);
         Ok(k)
     }
@@ -553,6 +559,25 @@ impl SessionTable {
         (plan, released)
     }
 
+    /// A 1214 control ends a separate tokenization segment. The bytes AND every control
+    /// through the cut must match. Generated IDs are never a source of prompt tokens.
+    pub(crate) fn template_prefix(&self, text: &str, spans: &[(usize, usize)]) -> Option<(usize, Vec<u32>)> {
+        let (id, previous) = self.last_template.as_ref()?;
+        let s = self.sessions.get(id)?;
+        if text.len() < TEMPLATE_MIN {
+            return None;
+        }
+        let shared = common_prefix(&s.text.as_bytes()[..s.prompt_len], text.as_bytes());
+        let count = previous.iter().zip(spans).take_while(|(a, b)| a == b && a.1 <= shared).count();
+        let cut = previous.get(count.checked_sub(1)?)?.1;
+        if cut < TEMPLATE_MIN {
+            return None;
+        }
+        // A generated ID with no bytes can share the final control's end.
+        let n = s.ends.partition_point(|&end| end < cut);
+        (s.ends.get(n) == Some(&cut)).then(|| (count, s.ids[..=n].to_vec()))
+    }
+
     /// Choose the session for already-tokenized prompt IDs (used by `Encoding::V41_1214`, where
     /// template control tokens and literal text of the same spelling have different token IDs).
     /// Matches sessions by longest shared token-ID prefix so control vs. plain tokens never collide.
@@ -655,6 +680,13 @@ impl SessionTable {
         std::mem::swap(&mut s.ids, &mut finished.ids);
         std::mem::swap(&mut s.ends, &mut finished.ends);
         std::mem::swap(&mut s.spans, &mut finished.spans);
+        if let Some(controls) = finished.controls.take().filter(|v| {
+            v.len() <= 4096 && v.last().is_some_and(|&(_, end)| end >= TEMPLATE_MIN)
+        }) {
+            self.last_template = Some((session_id, controls));
+        } else if self.last_template.as_ref().is_some_and(|(id, _)| *id == session_id) {
+            self.last_template = None;
+        }
         s.prompt_len = finished.prompt_len;
         s.busy = false;
         self.evict(session_id, 0)
@@ -1114,6 +1146,59 @@ mod tests {
             "model": {"type": "BPE", "vocab": vocab, "merges": []},
             "added_tokens": [{"id": crate::vision::IMAGE_TOKEN_ID, "content": crate::encoding::IMAGE_PLACEHOLDER, "special": true, "normalized": false}]
         }).to_string()).unwrap()
+    }
+
+    #[test]
+    fn template_prefix_stops_at_the_last_identical_control() {
+        use crate::encoding::{EncodedPrompt, IMAGE_PLACEHOLDER as mark};
+        let tok = byte_tokenizer();
+        let mut table = SessionTable::new(4, 1 << 20);
+        let lead = "한글 abc\n".repeat(14_000);
+        let text = format!("{lead}{mark}literal{mark}끝{mark}tail");
+        let spans: Vec<_> = text.match_indices(mark).map(|(i, _)| (i, i + mark.len())).collect();
+        let prompt = EncodedPrompt { text: text.clone(), special_spans: Some(spans.clone()) };
+        let ids = tok.encode_prompt(&prompt, 8);
+        let id = table.plan_ids(ids.clone()).0.session_id;
+        let mut saved = FinishedSession::new(text.clone(), ids.clone(), vec![], &tok.encode(mark), &tok);
+        saved.controls = Some(spans.clone());
+        table.finish_prepared(id, &mut saved);
+        // An identical byte sequence may have been supplied as plain text in the other turn.
+        for (next, controls, count) in [
+            (text.clone(), vec![spans[0], spans[2]], 1),
+            (text.replace("끝", "꽁"), spans.clone(), 2),
+            (format!("{text}{mark}"), spans.clone(), 3),
+            (text[..spans[1].1].to_string(), spans[..2].to_vec(), 2),
+        ] {
+            let prefix = table.template_prefix(&next, &controls);
+            assert_eq!(prefix.as_ref().unwrap().0, count);
+            let actual = tok.encode_continuation(&next, &controls, prefix, 8);
+            assert_eq!(actual, tok.encode_prompt(&EncodedPrompt { text: next, special_spans: Some(controls) }, 1));
+        }
+        assert!(table.template_prefix(&text, &spans[1..]).is_none());
+        assert!(table.template_prefix(&text.replacen("abc", "xyz", 1), &spans).is_none());
+        table.finish(id, &text, &ids, &[], &tok);
+        assert!(table.template_prefix(&text, &spans).is_none());
+    }
+
+    #[test]
+    fn template_prefix_excludes_empty_generated_ids_and_survives_unrelated_turns() {
+        use crate::encoding::{EncodedPrompt, IMAGE_PLACEHOLDER};
+        let tok = byte_tokenizer();
+        let mut table = SessionTable::new(4, 1 << 20);
+        let text = format!("{}{IMAGE_PLACEHOLDER}", "x".repeat(TEMPLATE_MIN));
+        let spans = vec![(TEMPLATE_MIN, text.len())];
+        let ids = tok.encode_prompt(&EncodedPrompt { text: text.clone(), special_spans: Some(spans.clone()) }, 1);
+        let id = table.plan_ids(ids.clone()).0.session_id;
+        assert!(tok.token_bytes(256).is_empty());
+        let mut saved = FinishedSession::new(text.clone(), ids.clone(), vec![], &[256, 256], &tok);
+        saved.controls = Some(spans.clone());
+        table.finish_prepared(id, &mut saved);
+        let short = tok.encode("other");
+        let other = table.plan_ids(short.clone()).0.session_id;
+        table.finish(other, "other", &short, &[], &tok);
+        assert_eq!(table.template_prefix(&text, &spans), Some((1, ids)));
+        table.abandon(id);
+        assert!(table.template_prefix(&text, &spans).is_none());
     }
 
     #[test]
