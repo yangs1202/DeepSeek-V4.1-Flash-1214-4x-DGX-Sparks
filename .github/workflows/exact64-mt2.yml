@@ -1,0 +1,35 @@
+name: Exact copy projections
+
+on:
+  pull_request:
+    paths:
+      - 'ds41f-4xgx10-switchless/engine/model/model.cu'
+      - 'ds41f-4xgx10-switchless/engine/model/config.h'
+      - 'ds41f-4xgx10-switchless/engine/model/v18_flags.h'
+      - 'ds41f-4xgx10-switchless/engine/model/tests/exact64_mt2_test.cpp'
+      - '.github/workflows/exact64-mt2.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  exact64-mt2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check copy bucket selection and rank flags
+        working-directory: ds41f-4xgx10-switchless/engine
+        run: |
+          test_bin="$RUNNER_TEMP/exact64_mt2_test"
+          for ranks in 4 8; do
+            g++ -std=c++17 -O2 -I. -DDSGB10_RANKS="$ranks" model/tests/exact64_mt2_test.cpp -o "$test_bin"
+            "$test_bin" 0
+            DSGB10_EXACT64_MT2=1 "$test_bin" 1
+            DSGB10_V18=0 DSGB10_EXACT64_MT2=1 "$test_bin" 0
+            for value in '' 0 2 1x; do
+              DSGB10_EXACT64_MT2="$value" "$test_bin" 0
+            done
+          done

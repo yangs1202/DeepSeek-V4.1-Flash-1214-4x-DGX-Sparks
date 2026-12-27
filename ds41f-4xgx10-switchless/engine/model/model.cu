@@ -822,7 +822,9 @@ void Model::Impl::engram_apply(int L, int R) {
   const int eg = R > kDecodeRows ? ((wide_exact() & 16) ? kDecodeRows : 0) : R > dsk::kLowRows && (r16_exact() & 16) ? dsk::kLowRows : 0;
   if (eg && R > kDecodeRows && (wide_exact() & 64)) {  // exact wide: the decode GEMV's sums, one read of the weights
     const dsk::Fp8Seg es{w.e_wkv, w.e_skv, e_kv, kEngramN};
-    dsk::gemv_fp8_rows(e_xq, e_xs, R, &es, 1, kEngramK, c8k, st);
+    dsk::GemvCfg cw = c8k;
+    if (exact64_mt2(g_xbody, R)) cw.mt = 2;
+    dsk::gemv_fp8_rows(e_xq, e_xs, R, &es, 1, kEngramK, cw, st);
   } else if (eg) {  // exact: the decode GEMV in groups
     for (int r0 = 0; r0 < R; r0 += eg)
       dsk::gemv_fp8(e_xq + (size_t)r0 * kEngramK, e_xs + (size_t)r0 * (kEngramK / 32), std::min(eg, R - r0),
@@ -906,7 +908,9 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     }
   } else if ((wx & 65) == 65) {  // exact wide: the 16-row GEMV's sums, one read of the weights
     dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, attn_y, yq, ys, st, norm_nt(c8k, R));
-    dsk::gemv_fp8_rows(yq, ys, R, seg, 2, kDim, c8k, st);
+    dsk::GemvCfg cw = c8k;
+    if (exact64_mt2(g_xbody, R)) cw.mt = 2;
+    dsk::gemv_fp8_rows(yq, ys, R, seg, 2, kDim, cw, st);
   } else if (wx & 1) {  // exact: the 16-row GEMV in groups
     dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, attn_y, yq, ys, st, norm_nt(c8k, R));
     for (int r0 = 0; r0 < R; r0 += kDecodeRows) {

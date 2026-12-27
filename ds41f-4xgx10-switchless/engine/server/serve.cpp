@@ -2684,6 +2684,7 @@ class Server {
       rr[k] = vc > 1 ? vc : 1;
       tot_rr += rr[k];
     }
+    const int requested_rows = tot_rr;  // valid continuations plus one row for each fresh entry
     static const bool alloc_v7 = !getenv("DSGB10_BATCH_ALLOC_V7") || atoi(getenv("DSGB10_BATCH_ALLOC_V7")) != 0;
     if (drafts) {
       const int wide_s = model::batch_wide_min_sessions();
@@ -2992,6 +2993,10 @@ class Server {
                       st.pause_drained, st.pause_discarded, st.kv_retire);
         dr += b;
       }
+      if (planned_steps == 1) {
+        std::snprintf(b, sizeof b, "; resume rows=%d->%d", requested_rows, tot_rr);
+        dr += b;
+      }
     }
     std::printf("serve: batch of %d: %zu steps in %.1f ms, %.2f ms a step (median); req, tokens, end: %s%s\n", n,
                 g_t_wait.size(), 1e3 * dt, d.empty() ? 0.0 : d[d.size() / 2], ends.c_str(), dr.c_str());
@@ -3050,8 +3055,9 @@ class Server {
     const model::Model::StateInfo si = S ? m_.state_info(S->h) : model::Model::StateInfo{};
     const DecodeEnd* de = &f.de;
     if (de->vsteps) {
-      char h67[48] = "";  // blk7: only with longer blocks, so the default log line is the old one
-      if (dspark::draft_rows() > dspark::kDraftModel || dspark::draft_rows_batch() > dspark::kDraftModel)
+      char h67[48] = "";  // Copy windows can fill the upper bins even with short model drafts.
+      if (de->rows_hist[6] || de->rows_hist[7] ||
+          dspark::draft_rows() > dspark::kDraftModel || dspark::draft_rows_batch() > dspark::kDraftModel)
         std::snprintf(h67, sizeof h67, " 6..7: %d %d;", de->rows_hist[6], de->rows_hist[7]);
       std::printf("serve: req %llu drafts: %d verify steps, %.2f drafts verified and %.2f accepted per step, "
                   "steps verifying 0..5: %d %d %d %d %d %d;%s gate %.3f (%.3f-%.3f); GPU ms by rows:",
@@ -3060,7 +3066,7 @@ class Server {
                   de->rows_hist[3], de->rows_hist[4], de->rows_hist[5], h67,
                   de->gate_sum / std::max(1, de->gate_n),
                   de->gate_min, de->gate_max);
-      for (int r = 1; r <= model::ops::kDrafts + 1; ++r)
+      for (int r = 1; r <= model::kMaxRows; ++r)
         if (de->gpu_n[r]) std::printf(" %d: %.2f (%d)", r, de->gpu_ms[r] / de->gpu_n[r], de->gpu_n[r]);
       std::printf("\n");
     }
