@@ -1845,6 +1845,7 @@ class Server {
   // a token timestamp for every live flight, keep the original boundary.
   int tail_end(int normal, double oldest, bool aged) const {
     if (!owner_.pair_us || rot_.empty() || rot_.size() > 2 || !m_.spec()) return normal;
+    if (engram_yield() && !owner_.engram_measured) return normal;  // [0,1) alone understates [1,3)
     const int bs = (int)rot_.size();
     if (bs == 2 && (m_.spec_batch_rows() < 4 || m_.spec_batch_entries() < 2)) return normal;
     for (const Flight& d : rot_)
@@ -1943,10 +1944,12 @@ class Server {
     }
     const double sl_ms = (sl_trace || join || measure) ? (now_s() - t_sl0) * 1e3 : 0.0;
     if ((join || measure) && !last_slice) {
-      // The initial Engram pair [0,2) seeds this chunk's estimate. Retain
-      // the slowest observed cost normalized to two layers until owner reset.
+      // The initial Engram pair [0,2) seeds this chunk's estimate (with
+      // DSGB10_PF_ENGRAM_YIELD, [0,1) and then [1,2)). Retain the slowest
+      // observed cost normalized to two layers until owner reset.
       const double us = 2e3 * sl_ms / (lend - lbeg);
       owner_.pair_us = std::max(owner_.pair_us, (uint32_t)std::ceil(std::min<double>(UINT32_MAX, us)));
+      if (engram_yield() && weave::covers_layers(kEngramNoYieldMask, lbeg, lend)) owner_.engram_measured = true;
       if (measure) r.pair_us_per_row = std::max(1u, (uint32_t)std::ceil(double(owner_.pair_us) / owner_.rows));
       if (measure && engram_yield()) r.layer_us_per_row = weave::layer_us_per_row(owner_.pair_us, owner_.rows);
     }
@@ -3211,6 +3214,7 @@ class Server {
     int rows2 = 0;
     double idle_before = 0;  // cumulative wait before this encoder chunk
     uint32_t pair_us = 0;
+    bool engram_measured = false;  // DSGB10_PF_ENGRAM_YIELD: pair_us includes an Engram layer
     int next_rows = 0;
     int next_layer = 0;
     int end_layer = 0;

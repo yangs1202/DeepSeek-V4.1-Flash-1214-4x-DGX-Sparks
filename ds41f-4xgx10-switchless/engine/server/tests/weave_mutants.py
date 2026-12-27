@@ -68,6 +68,10 @@ MUTANTS = [
      "uint32_t((uint64_t(pair_us) + 2ull * rows - 1) / (2ull * rows))", "uint32_t((uint64_t(pair_us) + rows - 1) / rows)"),
     ("one layer's cost rounds down",
      "(uint64_t(pair_us) + 2ull * rows - 1) / (2ull * rows)", "uint64_t(pair_us) / (2ull * rows)"),
+    ("one layer's cost can reach zero",
+     "std::max<uint32_t>(1, uint32_t((uint64_t(pair_us)", "std::max<uint32_t>(0, uint32_t((uint64_t(pair_us)"),
+    ("a slice ending before an Engram layer counts as covering it",
+     "  for (int l = std::max(0, begin); l < end && l < 64; ++l)", "  for (int l = std::max(0, begin); l <= end && l < 64; ++l)"),
 ]
 
 

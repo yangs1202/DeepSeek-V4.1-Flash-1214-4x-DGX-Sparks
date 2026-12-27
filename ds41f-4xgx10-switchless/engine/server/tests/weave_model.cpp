@@ -489,6 +489,11 @@ static bool engram_yield_slices() {
       slice_end(true, false, 12, 2048, 20, open) != 14 || slice_end(true, false, 7, 512, 20, open) != 14 ||
       slice_end(false, true, 20, 128, 40, open) != 30 || slice_end(false, false, 10, 64, 40, open) != 20)
     return false;
+  // A tail join waits for a measured slice holding an Engram layer (serve.cpp tail_end).
+  if (covers_layers(kMask, 0, 1) || !covers_layers(kMask, 1, 2) || !covers_layers(kMask, 0, 2) ||
+      covers_layers(kMask, 2, 14) || !covers_layers(kMask, 13, 15) || covers_layers(kMask, 15, 20) ||
+      covers_layers(kMask, 3, 3))
+    return false;
   for (int rows : {1, 64, 512, 2048, 2049, 3072, 4096, 8192, 12288, 16384}) {
     int on = 0, off = 0, widest_on = 0, widest_off = 0;
     bool at1 = false, at14 = false;
@@ -529,7 +534,8 @@ static bool engram_yield_budget() {
   using namespace srv::weave;
   if (layer_us_per_row(70600, 8192) != 5 || layer_us_per_row(28172, 2048) != 7 ||
       layer_us_per_row(1, 8192) != 1 || layer_us_per_row(16384, 8192) != 1 || layer_us_per_row(16385, 8192) != 2 ||
-      layer_us_per_row(UINT32_MAX, 2048) != 1048576 || layer_us_per_row(100, 0) != 0) return false;
+      layer_us_per_row(UINT32_MAX, 2048) != 1048576 || layer_us_per_row(100, 0) != 0 ||
+      layer_us_per_row(0, 8192) != 1) return false;
   const FairBudget solo{96000, 6000, 0, 26000}, batch{96000, 6000, 0, 62000};
   if (solo.rows(8192, 9) != 7040 || solo.rows(8192, layer_us_per_row(70600, 8192)) != 8192) return false;
   if (batch.slack_us() != 28000 || batch.rows(8192, 14) != 2048 ||
