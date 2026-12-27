@@ -32,6 +32,7 @@ upstream 대비 수정한 것:
 | `perf(frontend): compare long 1214 session prefixes in blocks` | `ds41f-4xgx10-switchless/frontend/src/session.rs` | 1214 텍스트 요청에서 세션을 찾을 때 첫 32개 토큰 ID가 일치하면 이후 16개씩 비교한다. 차이가 있는 블록에서는 첫 불일치 위치를 찾아 정확한 재사용 길이를 유지하고, 긴 대화가 겹칠 때 세션 테이블의 잠금 시간을 줄인다. |
 | `perf(frontend): reuse processed messages when rendering prompts` | `ds41f-4xgx10-switchless/frontend/src/encoding.rs` | 1214 긴 대화를 렌더링하기 직전에 메시지 배열을 두 번 깊게 복사하던 문제. 이미지 처리가 끝난 배열을 렌더러로 넘겨 재사용한다. |
 | `perf(frontend): skip impossible DSML matches while streaming` | `ds41f-4xgx10-switchless/frontend/src/encoding.rs` | 스트리밍 중 특수 토큰의 위치를 확인할 때 DSML 표식이 없는 구간은 검색을 건너뛴다. 다음 조각에서 도구 호출이 시작될 수 있는 접미사는 유지한다. |
+| `perf(frontend): search session cut points from the last added token` | `ds41f-4xgx10-switchless/frontend/src/session.rs`, `tokenizer/mod.rs` | 이미지 요청 등에서 공통 텍스트 끝에 가까운 제어 토큰 경계부터 확인한다. 재사용할 수 있는 경계를 찾으면 앞부분의 토큰 탐색을 생략한다. |
 
 작업 규칙과 upstream 동기화 절차는 [AGENTS.md](AGENTS.md)에 있다.
 

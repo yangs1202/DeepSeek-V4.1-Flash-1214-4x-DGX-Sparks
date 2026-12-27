@@ -464,22 +464,12 @@ impl SessionTable {
                 let s = &self.sessions[&sid];
                 // The last cut point within the shared text that is a token boundary of the session
                 // and an edge of an added token in the new text.
-                let mut cut = (0, 0); // (byte position, ids before it)
-                for (a, e) in tok.added_spans(text) {
-                    if a > shared {
-                        break;
-                    }
-                    for p in [a, e] {
-                        if p <= shared && p > cut.0 {
-                            // The LAST id that ends at p: a span's ids share one end byte, so a cut
-                            // inside a span matches no id and the span stays whole.
-                            let k = s.ends.partition_point(|&x| x <= p);
-                            if k > 0 && s.ends[k - 1] == p {
-                                cut = (p, k);
-                            }
-                        }
-                    }
-                }
+                let cut = tok.added_edges(text, shared).find_map(|p| {
+                    // The LAST id that ends at p: a span's ids share one end byte, so a cut
+                    // inside a span matches no id and the span stays whole.
+                    let k = s.ends.partition_point(|&x| x <= p);
+                    (p > 0 && k > 0 && s.ends[k - 1] == p).then_some((p, k))
+                }).unwrap_or((0, 0));
                 let reusable = match images {
                     None => true,
                     Some((spans, ids)) => {
@@ -1061,6 +1051,29 @@ mod tests {
         assert_ne!(plan2.session_id, plan.session_id);
         assert!(plan2.reused <= spans1[0].0 as usize, "nothing is reused from another image on: {}", plan2.reused);
         assert_eq!(plan2.ids, ids2);
+    }
+
+    #[test]
+    fn image_plan_checks_literal_ids_at_the_last_added_edge() {
+        let tok = byte_tokenizer();
+        let ph = crate::encoding::IMAGE_PLACEHOLDER;
+        let prefix = format!("{}{ph}{}", "a".repeat(80), "한".repeat(150));
+        let text = format!("{prefix}{ph}tail");
+        let (ids, spans) = with_images(&tok, &text, &[5, 7], &[11, 22]);
+        let mut t = SessionTable::new(8, 1 << 20);
+        t.next_id = 100;
+        let (first, _) = t.plan_images(&text, &tok, &spans, &ids);
+        t.finish_images(first.session_id, &text, &ids, &spans, &[], &tok);
+        // Same spelling, but the second placeholder is now literal text. The image hash
+        // check stops the match at its start, which is itself an added-token edge.
+        let before = spans[1].0 as usize;
+        let mut literal = ids[..before].to_vec();
+        literal.extend(tok.encode_plain(&text[prefix.len()..]));
+        let (p, released) = t.plan_images(&text, &tok, &spans[..1], &literal);
+        assert!(released.is_empty());
+        assert_eq!((p.session_id, p.base_session_id, p.matched), (101, 100, 100));
+        assert_eq!((p.shared, p.reused, p.common), (prefix.len(), before, before));
+        assert_eq!(p.ids, literal);
     }
 
     /// A byte tokenizer whose only added token is the image placeholder: independent of model files.
