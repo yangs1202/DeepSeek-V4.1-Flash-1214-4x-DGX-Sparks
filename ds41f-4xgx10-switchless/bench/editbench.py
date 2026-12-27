@@ -556,29 +556,30 @@ def add_args(ap):
 # --- the report: the run joined to dsfront's dump and rank 0's log ---
 
 RE_DRAFTS = re.compile(r"serve: req (\d+) drafts: (\d+) verify steps, ([\d.]+) drafts verified and ([\d.]+) accepted per step, "
-                       r"steps verifying 0\.\.5: (\d+) (\d+) (\d+) (\d+) (\d+) (\d+); gate ([\d.]+) \(([\d.]+)-([\d.]+)\); "
-                       r"GPU ms by rows:(.*)")
-RE_REQ = re.compile(r"serve: req (\d+) session [0-9a-f]+: prompt (\d+), reused (\d+) \((\w+)\), prefill ([\d.]+) ms \(\d+ tok/s\), "
+                       r"steps verifying 0\.\.5: (\d+(?: \d+){5});(?: 6\.\.7: (\d+ \d+);)? "
+                       r"gate ([\d.]+) \([\d.]+-[\d.]+\); GPU ms by rows:(.*)")
+RE_REQ = re.compile(r"serve: req (\d+) session [0-9a-f]+: prompt (\d+), reused (\d+) \((\w+)[^)]*\), prefill ([\d.]+) ms \([\d.]+ tok/s\), "
                     r"(\d+) tokens in ([\d.]+) ms \(([\d.]+) tok/s\), (\w+);")
 
 
 def parse_log(path):
     eng = {}
-    for line in open(path, errors="replace"):
-        m = RE_DRAFTS.search(line)
-        if m:
-            g = m.groups()
-            eng.setdefault(int(g[0]), {}).update(
-                vsteps=int(g[1]), verified=float(g[2]), accepted=float(g[3]), hist=[int(x) for x in g[4:10]],
-                gate=float(g[10]), gpu_by_rows={int(r): (float(ms), int(n)) for r, ms, n in
-                                                re.findall(r"(\d+): ([\d.]+) \((\d+)\)", g[13])})
-            continue
-        m = RE_REQ.search(line)
-        if m:
-            g = m.groups()
-            eng.setdefault(int(g[0]), {}).update(
-                n_prompt=int(g[1]), reused=int(g[2]), how=g[3], prefill_ms=float(g[4]), out_tokens=int(g[5]),
-                decode_ms=float(g[6]), decode_tps=float(g[7]), end=g[8])
+    with open(path, errors="replace") as log:
+        for line in log:
+            m = RE_DRAFTS.search(line)
+            if m:
+                req, steps, verified, accepted, h05, h67, gate, gpu = m.groups("")
+                eng.setdefault(int(req), {}).update(
+                    vsteps=int(steps), verified=float(verified), accepted=float(accepted),
+                    hist=[int(x) for x in h05.split() + h67.split()], gate=float(gate),
+                    gpu_by_rows={int(r): (float(ms), int(n)) for r, ms, n in re.findall(r"(\d+): ([\d.]+) \((\d+)\)", gpu)})
+                continue
+            m = RE_REQ.search(line)
+            if m:
+                g = m.groups()
+                eng.setdefault(int(g[0]), {}).update(
+                    n_prompt=int(g[1]), reused=int(g[2]), how=g[3], prefill_ms=float(g[4]), out_tokens=int(g[5]),
+                    decode_ms=float(g[6]), decode_tps=float(g[7]), end=g[8])
     return eng
 
 
@@ -620,7 +621,8 @@ def agg(rows):
     ms = sum(r["decode_ms"] for r in e)
     v = [r for r in e if r.get("vsteps")]
     steps = sum(r["vsteps"] for r in v)
-    hist = [sum(r["hist"][i] for r in v) for i in range(6)]
+    # Older joined.jsonl rows have six bins. The engine caps wide copy steps at bin 7.
+    hist = [sum(r["hist"][i] for r in v if i < len(r["hist"])) for i in range(8)]
     pf = [r for r in rows if r.get("prefill_ms") is not None and r.get("n_prompt") is not None]
     c = [r for r in rows if r.get("copied") is not None and r.get("out_ids")]
     ver = sum(r["vsteps"] * r["verified"] for r in v)
@@ -631,7 +633,7 @@ def agg(rows):
                 verified_per_step=ver / steps if steps else None,
                 accept=sum(r["vsteps"] * r["accepted"] for r in v) / ver if ver else None,
                 gate=sum(r["vsteps"] * r["gate"] for r in v) / steps if steps else None,
-                hist=[h / sum(hist) for h in hist] if sum(hist) else None,
+                hist=[h / steps for h in hist] if steps and sum(hist) == steps else None,
                 ttft_ms=statistics.median(r["ttft_s"] * 1e3 for r in rows if r.get("ttft_s") is not None) if any(
                     r.get("ttft_s") is not None for r in rows) else None,
                 prefilled=sum(r["n_prompt"] - r["reused"] for r in pf),
@@ -645,7 +647,7 @@ def fmt(x, s="{:.1f}"):
 
 def fmt_table(groups):
     lines = ["| | turns | output tokens | copied | decode tok/s | tokens/step | drafts verified/step (accepted) | "
-             "steps verifying 0..5 | gate | TTFT median | prefilled | prefill tok/s |",
+             "steps verifying 0..6, 7+ | gate | TTFT median | prefilled | prefill tok/s |",
              "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for name, g in groups:
         lines.append(f"| {name} | {g['turns']} | {g['tokens']} | {fmt(g['copied'] and 100 * g['copied'], '{:.0f} %')} | "

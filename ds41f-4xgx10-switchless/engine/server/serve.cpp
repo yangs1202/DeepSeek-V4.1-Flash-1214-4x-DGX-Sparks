@@ -3059,8 +3059,9 @@ class Server {
     const model::Model::StateInfo si = S ? m_.state_info(S->h) : model::Model::StateInfo{};
     const DecodeEnd* de = &f.de;
     if (de->vsteps) {
-      char h67[48] = "";  // blk7: only with longer blocks, so the default log line is the old one
-      if (dspark::draft_rows() > dspark::kDraftModel || dspark::draft_rows_batch() > dspark::kDraftModel)
+      char h67[48] = "";  // Copy windows can fill the upper bins even with short model drafts.
+      if (de->rows_hist[6] || de->rows_hist[7] ||
+          dspark::draft_rows() > dspark::kDraftModel || dspark::draft_rows_batch() > dspark::kDraftModel)
         std::snprintf(h67, sizeof h67, " 6..7: %d %d;", de->rows_hist[6], de->rows_hist[7]);
       std::printf("serve: req %llu drafts: %d verify steps, %.2f drafts verified and %.2f accepted per step, "
                   "steps verifying 0..5: %d %d %d %d %d %d;%s gate %.3f (%.3f-%.3f); GPU ms by rows:",
@@ -3069,7 +3070,7 @@ class Server {
                   de->rows_hist[3], de->rows_hist[4], de->rows_hist[5], h67,
                   de->gate_sum / std::max(1, de->gate_n),
                   de->gate_min, de->gate_max);
-      for (int r = 1; r <= model::ops::kDrafts + 1; ++r)
+      for (int r = 1; r <= model::kMaxRows; ++r)
         if (de->gpu_n[r]) std::printf(" %d: %.2f (%d)", r, de->gpu_ms[r] / de->gpu_n[r], de->gpu_n[r]);
       std::printf("\n");
     }
