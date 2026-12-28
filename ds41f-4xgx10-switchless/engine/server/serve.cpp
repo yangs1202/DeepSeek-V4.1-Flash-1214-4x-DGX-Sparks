@@ -1350,66 +1350,84 @@ class Server {
   bool nest() {
     if ((ws_.decode_due && !rot_.empty()) || pending_replay_serial_ != 0 ||
         !weave::nest_at(nest_rows(), owner_.ced, owner_.replay, owner_.pair, owner_.cancelled, owner_.rows,
-                        owner_.active ? owner_.next_layer : 0, owner_.end_layer, owner_.nest_layer))
+                        owner_.active ? owner_.next_layer : 0, owner_.end_layer, owner_.nest_layer, owner_.nest_ran,
+                        owner_.nest_reads))
       return false;
     auto own = reads_.begin();
     for (; own != reads_.end(); ++own)
       if (own->serial == owner_.serial) break;
     if (own == reads_.end()) die("serve: slice owner serial=%llu missing from reads_", (unsigned long long)owner_.serial);
-    auto waiting = reads_.end();  // admitted between chunks, and a waited or aged pick gave the chunk to the long read
-    for (auto it = reads_.begin(); it != reads_.end(); ++it)
-      if (it != own && nestable(*it) && (waiting == reads_.end() || it->n - it->q < waiting->n - waiting->q)) waiting = it;
-    const uint64_t chunk_session = own->f.rq.h.session_id;
-    if (waiting == reads_.end()) {
+    const uint64_t chunk_serial = own->serial, chunk_session = own->f.rq.h.session_id;
+    const unsigned long long chunk_req = own->f.rq.h.req_id;
+    // The next one: the shortest read admitted between chunks that still waits for its chunk (a waited or
+    // aged pick gave the chunk to the long read), else the next submit when it is such a read.
+    auto waiting = reads_.end();
+    const auto next_one = [&] {
+      waiting = reads_.end();
+      for (auto it = reads_.begin(); it != reads_.end(); ++it)
+        if (it->serial != chunk_serial && nestable(*it) &&
+            (waiting == reads_.end() || it->n - it->q < waiting->n - waiting->q))
+          waiting = it;
+      if (waiting != reads_.end()) return true;
       if (!wait_.empty() || !ready_.empty()) return false;  // those come first, when the chunk has ended
       const Request* next = io_.next_submit();
-      if (!next || !nest_ok(*next, chunk_session)) return false;
-    }
-    const double t0 = now_s();
+      return next && nest_ok(*next, chunk_session);
+    };
+    if (!next_one()) return false;
     const int at = owner_.next_layer, rows = owner_.rows;
-    const unsigned long long chunk_req = own->f.rq.h.req_id;
     parked_ = owner_;
     parked_.nest_layer = at;
+    parked_.nest_ran = 0;
     owner_ = SliceOwner{};
     parked_pf_ = ws_.pf;
     ws_.pf = {};
-    unsigned long long req = 0;
-    nest_new_ = -1;
-    if (waiting != reads_.end()) {
-      nest_serial_ = waiting->serial;
-      req = waiting->f.rq.h.req_id, nest_new_ = waiting->n - waiting->q;
-    } else {
-      Event e;
-      bool got = false;
-      while (!got && io_.pop(e, 0)) {  // the releases before it, as the loop takes them
-        if (e.release) {
-          if (flying_.count(e.session)) later_.insert(e.session);
-          else release(e.session);
-        } else if (!e.rq.conn->dead) {
-          got = true;
+    do {  // a burst: the reads that wait run one after another (weave.h: nest_more)
+      const double t0 = now_s();
+      unsigned long long req = 0;
+      nest_new_ = -1;
+      nest_serial_ = 0;
+      if (waiting != reads_.end()) {
+        nest_serial_ = waiting->serial;
+        req = waiting->f.rq.h.req_id, nest_new_ = waiting->n - waiting->q;
+      } else {
+        Event e;
+        bool got = false;
+        while (!got && io_.pop(e, 0)) {  // the releases before it, as the loop takes them
+          if (e.release) {
+            if (flying_.count(e.session)) later_.insert(e.session);
+            else release(e.session);
+          } else if (!e.rq.conn->dead) {
+            got = true;
+          }
+        }
+        if (got && !nest_ok(e.rq, chunk_session)) {  // a release before it changed its plan
+          ready_.push_back(std::move(e.rq));
+        } else if (got) {
+          req = e.rq.h.req_id;
+          start(std::move(e.rq));  // nest_serial_: its read, when it does fit (start); a whole read is over here
         }
       }
-      if (got && !nest_ok(e.rq, chunk_session)) {  // a release before it changed its plan
-        ready_.push_back(std::move(e.rq));
-      } else if (got) {
-        req = e.rq.h.req_id;
-        start(std::move(e.rq));  // nest_serial_: its read, when it does fit (start); a whole read is over here
+      while (!g_stop && nest_serial_ != 0 &&
+             std::any_of(reads_.begin(), reads_.end(), [this](const Read& r) { return r.serial == nest_serial_; })) {
+        sweep();
+        weave();
       }
-    }
-    while (!g_stop && nest_serial_ != 0 &&
-           std::any_of(reads_.begin(), reads_.end(), [this](const Read& r) { return r.serial == nest_serial_; })) {
-      sweep();
-      weave();
-    }
-    if (g_stop) drain_owner_for_stop();  // the nested read's slices in progress, in the side buffers
+      if (g_stop) drain_owner_for_stop();  // the nested read's slices in progress, in the side buffers
+      nest_serial_ = 0;
+      if (nest_new_ < 0) break;  // the submit did not fit after all: it waits for the chunk's end
+      ++parked_.nest_ran, ++parked_.nest_reads;
+      std::printf("serve: req %llu ran inside req %llu's chunk of %d rows, at layer %d: %d new rows, %.1f ms\n", req,
+                  chunk_req, rows, at, nest_new_, 1e3 * (now_s() - t0));
+      if (g_stop || !weave::nest_more(parked_.nest_ran, parked_.nest_reads)) break;
+      if (!rot_.empty()) {  // the requests decoding have a run between two of them
+        ws_.decode_due = true;
+        weave();
+      }
+    } while (!g_stop && next_one());
     ws_.pf = parked_pf_;
     owner_ = parked_;
     parked_ = SliceOwner{};
-    nest_serial_ = 0;
     if (!rot_.empty()) ws_.decode_due = true;  // the requests decoding, then the chunk's next slice
-    if (nest_new_ >= 0)
-      std::printf("serve: req %llu ran inside req %llu's chunk of %d rows, at layer %d: %d new rows, %.1f ms\n", req,
-                  chunk_req, rows, at, nest_new_, 1e3 * (now_s() - t0));
     return true;
   }
 
@@ -3348,7 +3366,8 @@ class Server {
     weave::Last pf_after{};
     bool cancelled = false;
     bool cancelled2 = false;
-    int nest_layer = -1;  // DSGB10_PF_NEST: its next layer when it was last set aside
+    // DSGB10_PF_NEST: its next layer when it was last set aside, the reads that ran then, and in all
+    int nest_layer = -1, nest_ran = 0, nest_reads = 0;
   };
   SliceOwner owner_{};
   // DSGB10_PF_NEST (nest): a long chunk set aside between two of its layers, the read that runs
