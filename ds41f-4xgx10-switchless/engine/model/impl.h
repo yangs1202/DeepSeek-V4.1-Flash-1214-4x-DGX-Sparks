@@ -268,6 +268,8 @@ struct Model::Impl {
   dsk::GemvCfg c8k{1, 1, 8}, c8{1, 1, 16}, cwoa{1, 4, 4}, cgate{1, 1, 8}, chead{2, 1, 16};
 
   std::unique_ptr<detail::Prefill> pf;
+  std::unique_ptr<detail::Prefill> pf_alt;  // DSGB10_PF_NEST: the set not in use (Model::prefill_side swaps)
+  bool pf_side = false;                     // pf is the side set
   std::unique_ptr<detail::Store> store_s;
   std::unique_ptr<detail::Spec> spec;
   uint8_t* skip_ix_d = nullptr;  // device [2]: [0] ratio-1 (pos<=511), [1] ratio-2 (pos<=1024)
@@ -376,6 +378,7 @@ struct Model::Impl {
 
   // ---- chunks of many rows (prefill.cu) -----------------------------------------------------
   void prefill_alloc(comm::Ring* ring = nullptr);
+  void prefill_buffers(detail::Prefill& p, int M);
   void prefill_engram(int a, int M, int set);  // the Engram lookups of positions [a, a + M) (hist's tokens)
   void engram_apply_p(int L, int M, int set, int next_set_ag = -1);
   void boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb, const float* pre,

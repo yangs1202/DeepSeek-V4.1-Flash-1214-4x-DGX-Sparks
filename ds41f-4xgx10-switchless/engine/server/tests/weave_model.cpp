@@ -527,6 +527,48 @@ static bool engram_yield_slices() {
          tail_slice_end(0, 6400, 20, open, 90000, 1, 38000, 52000, true) == 1;
 }
 
+// DSGB10_PF_NEST: which chunk is set aside for a short read, where, and how often. The synthetic part
+// uses the production costs (a layer of 8192 rows 35 ms, a decode step 45 ms, a nested read 300 ms)
+// with a short read always waiting, the worst case for the long chunk.
+static bool nest_policy() {
+  using namespace srv::weave;
+  constexpr int kCap = 1024;
+  if (nest_at(0, true, false, false, false, 8192, 5, 20, -1)) return false;        // off
+  if (!nest_at(kCap, true, false, false, false, 8192, 1, 20, -1)) return false;    // after its first slice
+  if (nest_at(kCap, true, false, false, false, 8192, 0, 20, -1)) return false;     // never before it began
+  if (nest_at(kCap, false, false, false, false, 8192, 10, 40, -1) ||               // an exact pass
+      nest_at(kCap, true, true, false, false, 8192, 25, 40, -1) ||                 // the replay
+      nest_at(kCap, true, false, true, false, 8192, 5, 20, -1) ||                  // a pair
+      nest_at(kCap, true, false, false, true, 8192, 5, 20, -1))                    // cancelled: it just ends
+    return false;
+  if (nest_at(kCap, true, false, false, false, kCap, 5, 20, -1) ||                 // no longer than the read
+      !nest_at(kCap, true, false, false, false, kCap + 1, 5, 20, -1))
+    return false;
+  if (!nest_at(kCap, true, false, false, false, 8192, 20 - kNestLeft, 20, -1) ||   // layers left
+      nest_at(kCap, true, false, false, false, 8192, 20 - kNestLeft + 1, 20, -1))
+    return false;
+  if (nest_at(kCap, true, false, false, false, 8192, 5 + kNestGap - 1, 20, 5) ||   // layers since the last one
+      !nest_at(kCap, true, false, false, false, 8192, 5 + kNestGap, 20, 5))
+    return false;
+  if (nest_fits(kCap, 0) || !nest_fits(kCap, 1) || !nest_fits(kCap, kCap) || nest_fits(kCap, kCap + 1) ||
+      nest_fits(0, 1))
+    return false;
+  int own_ms = 0, nested_ms = 0, nests = 0, last = -1, longest_wait_ms = 0, since_ms = 0;
+  for (int layer = 0; layer < 20;) {
+    own_ms += 35 + 45, since_ms += 35 + 45;
+    ++layer;
+    if (layer < 20 && nest_at(kCap, true, false, false, false, 8192, layer, 20, last)) {
+      longest_wait_ms = std::max(longest_wait_ms, since_ms);
+      nested_ms += 300, ++nests, last = layer, since_ms = 0;
+    }
+  }
+  // The chunk keeps at least half of the time, and a short read waits kNestGap slices at most
+  // (1,600 ms for the whole chunk without nesting).
+  std::printf("synthetic nest chunk_ms=%d nested_ms=%d nests=%d longest_wait_ms=%d\n", own_ms, nested_ms, nests,
+              longest_wait_ms);
+  return nests == 5 && 2 * own_ms >= own_ms + nested_ms && longest_wait_ms == kNestGap * (35 + 45);
+}
+
 // The fair budget on one layer's cost. Fixed costs from the production regression (7 ms + 3.46 us
 // per row and layer, Engram layers alike), not a GPU benchmark: a solo decoder (26 ms step) keeps
 // 8192-row chunks; a batch (62 ms step, 28 ms of slack) lifts chunks off the 2048-row floor.
@@ -669,6 +711,7 @@ int main() {
     return std::printf("decode budget failed\n"), 1;
   if (!fair_turns() || !fair_replay()) return std::printf("fair scheduling failed\n"), 1;
   if (!engram_yield_slices() || !engram_yield_budget()) return std::printf("engram yield failed\n"), 1;
+  if (!nest_policy()) return std::printf("nest policy failed\n"), 1;
   if (!local_pair_rewind()) return std::printf("local_pair_rewind failed\n"), 1;
   if (!slice_boundaries()) return std::printf("slice_boundaries failed\n"), 1;
   if (!tail_slices()) return std::printf("tail_slices failed\n"), 1;

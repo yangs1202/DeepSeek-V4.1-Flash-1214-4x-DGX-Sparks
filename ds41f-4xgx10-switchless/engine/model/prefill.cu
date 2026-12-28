@@ -70,14 +70,9 @@ size_t effective_device_free(size_t dfree, size_t dtotal) {
 
 }  // namespace
 
-void Model::Impl::prefill_alloc(comm::Ring* ring) {
-  if (pf) return;
-  dsk::prefill_tune_env(rank);  // DSGB10_PF_TUNE
-  size_t free0 = 0, free1 = 0, total = 0;
-  CUDA_CHECK(cudaMemGetInfo(&free0, &total));
-  pf = std::make_unique<Prefill>();
-  Prefill& p = *pf;
-  const int M = std::max(opt.prefill_rows, kReplay), Q = q_rows(M), padded = kRanks * Q;  // CED replays 128 rows
+// A Prefill's own buffers and streams, for chunks of up to M rows: everything but the gathered weights (pl).
+void Model::Impl::prefill_buffers(Prefill& p, int M) {
+  const int Q = q_rows(M), padded = kRanks * Q;
   p.cap = M, p.Q = Q;
   int mf = M;  // the largest chunk whose MoE fuses its combine: only those use ymoe and ysum
   while (mf > 1 && !dsk::moe_prefill_fuses(mf)) --mf;
@@ -207,6 +202,17 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.e_umap = dalloc<int>((size_t)Q);
   p.e_usrc_h = halloc<int>((size_t)4 * Q);
   p.e_umap_h = halloc<int>((size_t)4 * Q);
+}
+
+void Model::Impl::prefill_alloc(comm::Ring* ring) {
+  if (pf) return;
+  dsk::prefill_tune_env(rank);  // DSGB10_PF_TUNE
+  size_t free0 = 0, free1 = 0, total = 0;
+  CUDA_CHECK(cudaMemGetInfo(&free0, &total));
+  pf = std::make_unique<Prefill>();
+  Prefill& p = *pf;
+  const int M = std::max(opt.prefill_rows, kReplay), Q = q_rows(M), padded = kRanks * Q;  // CED replays 128 rows
+  prefill_buffers(p, M);
   // bf16 weights the prefill GEMMs read in the GEMV's tiled layout (tile_fp8 with 2 bytes per element),
   // and every rank's slices of the weights this rank's rows need whole (PLayer)
   uint8_t* tmp = dalloc<uint8_t>((size_t)kHead * kDim * 2);  // a gathered compressor matrix before tiling
@@ -362,6 +368,32 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
                   min_free / 1073741824.0);
     }
   }
+  // DSGB10_PF_NEST: a second, small set of buffers. A short read's chunks run in it between the layer
+  // slices of a long chunk, whose state stays in the first set (prefill_side). The gathered weights are
+  // shared. Its capacity covers the padded rows (4 q_rows(M) <= M + 31), so that a chunk of at most
+  // pf_nest_rows() rows takes the same kernels in either set.
+  if (const int nest = pf_nest_rows()) {
+    size_t free2 = 0, free3 = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free2, &total));
+    pf_alt = std::make_unique<Prefill>();
+    Prefill& s = *pf_alt;
+    prefill_buffers(s, std::max(nest, kReplay) + 64);
+    std::copy(std::begin(p.pl), std::end(p.pl), std::begin(s.pl));
+    s.toa = p.toa;
+    s.swa_boundary = p.swa_boundary;
+    sync();
+    CUDA_CHECK(cudaMemGetInfo(&free3, &total));
+    std::printf("rank %d: prefill side buffers for nested chunks of up to %d rows (DSGB10_PF_NEST): %.2f GiB\n", rank,
+                nest, free2 >= free3 ? (double)(free2 - free3) / 1073741824.0 : 0.0);
+  }
+}
+
+void Model::prefill_side(bool on) {
+  Impl& d = *d_;
+  if (on == d.pf_side) return;
+  if (!d.pf || !d.pf_alt) die("model: prefill_side without the side buffers (DSGB10_PF_NEST)");
+  std::swap(d.pf, d.pf_alt);
+  d.pf_side = on;
 }
 
 #ifdef DSGB10_NVTX

@@ -81,6 +81,20 @@ constexpr int tail_slice_end(int begin, int rows, int end_layer, uint64_t no_yie
   return second == first + 1 ? second : first;
 }
 
+// DSGB10_PF_NEST=cap. A long CED encoder chunk is set aside at a layer boundary so that a short read
+// (at most `cap` new rows) runs first, in a second set of prefill buffers: the request no longer waits
+// for the chunk's other layers and the decode runs between them. Not for a chunk the short read could
+// follow soon anyway (kNestLeft layers left), and the chunk advances kNestGap layers between two
+// nests, so that a stream of short reads leaves it at least half of the time.
+constexpr int kNestGap = 4, kNestLeft = 3;
+constexpr bool nest_at(int cap, bool ced, bool replay, bool pair, bool cancelled, int rows, int next_layer,
+                       int end_layer, int last_nest_layer) {
+  return cap > 0 && ced && !replay && !pair && !cancelled && rows > cap && next_layer > 0 &&
+         end_layer - next_layer >= kNestLeft && (last_nest_layer < 0 || next_layer - last_nest_layer >= kNestGap);
+}
+// The reads that may run in the side buffers: one chunk of text rows, not begun.
+constexpr bool nest_fits(int cap, int new_rows) { return new_rows >= 1 && new_rows <= cap; }
+
 constexpr uint64_t kWaitedEvery = 4;  // every fourth chunk is the longest-waiting read's
 
 // TP4 mixed CED only. Reserve a decode step and the guard before spending

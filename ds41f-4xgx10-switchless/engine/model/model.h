@@ -327,6 +327,10 @@ class Model {
   // request that ended early, ran in between): pending Engram lookups started for a chunk that will not
   // come are not this chunk's (they are matched by position only), and CED's kept positions start a new run.
   void prefill_fresh();
+  // DSGB10_PF_NEST: the prefill calls that follow use the side buffers (on) or the first set again. A
+  // long chunk between two of its layer slices keeps its state in the first set while a short read's
+  // chunks run in the side set. Every rank switches at the same command.
+  void prefill_side(bool on);
   // The prefill path's buffers and the weights it gathers, made now instead of by the first prefill:
   // every rank at the same point, after set_engram(). This rank's allocations come before ring's host
   // barrier and the weights' all-gathers after it, so a rank that cannot allocate stops every rank at
@@ -463,5 +467,10 @@ int pf_scratch();
 // DSGB10_PF_ENGRAM_YIELD=1 (TP4 only): with the fair weave, rank 0 may end CED encoder slices before
 // the Engram layers. Startup compares it across ranks (RankConfig::pf_layout_flags bit 31).
 bool pf_engram_yield();
+// DSGB10_PF_NEST=N (TP4 only; 0 or unset: off): rank 0 may set a long CED chunk aside at a layer
+// boundary and run a read of at most N new rows first, in a second set of prefill buffers
+// (Model::prefill_side). N is a multiple of 128, 128..2048. Startup compares it across ranks
+// (RankConfig::v18_flags bits 20-24).
+int pf_nest_rows();
 
 }  // namespace model
