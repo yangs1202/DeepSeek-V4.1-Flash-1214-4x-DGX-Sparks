@@ -632,7 +632,7 @@ class Server {
       const bool should_yield = std::exchange(yield_decode_, false);
       bool suppress_run = false;
       if (owner_.active || pending_replay_serial_ != 0) {
-        weave();
+        if (!nest()) weave();
         continue;
       }
       if (fair_deferred_) {
@@ -1183,6 +1183,11 @@ class Server {
     const auto it = std::prev(reads_.end());
     it->f = std::move(f);
     begin(*it, {});
+    if (parked_.active) {  // DSGB10_PF_NEST: only a read that fits the side buffers runs before the chunk goes on
+      if (!nestable(*it)) return;
+      nest_serial_ = it->serial;
+      nest_new_ = it->n - it->q;
+    }
     if (!whole(*it)) return;  // a long read: its chunks take their turns (weave)
     const bool had_decoders = !rot_.empty();
     const bool did_prefill = it->n - it->q > o_.small_rows;
@@ -1236,6 +1241,10 @@ class Server {
   }
 
   bool engram_yield() const { return model::pf_engram_yield() && fair_weave(); }
+
+  // DSGB10_PF_NEST (model.h): the rows of a read that may run inside a long chunk; 0: off. It needs the
+  // fair weave's layer slices, and slots of the server's own.
+  int nest_rows() const { return fair_weave() && !m_.kv_pool() ? model::pf_nest_rows() : 0; }
 
   weave::FairBudget fair_budget(double now, double oldest, int active) const {
     if (!active) return {pf_target_us(), pf_guard_us(), 0, 0};
@@ -1305,6 +1314,105 @@ class Server {
   }
   bool whole(const Read& r) const { return whole(r, !rot_.empty()); }
 
+  // DSGB10_PF_NEST: a read that has not begun and is one chunk of text rows for the side buffers.
+  bool nestable(const Read& r) const {
+    return !r.resume && !r.owns_images && r.f.rq.spans.empty() && r.pos == r.q && !r.replay_pending &&
+           weave::nest_fits(nest_rows(), r.n - r.q) && !Io::cancelled(r.f.rq);
+  }
+
+  // Whether the submit `rq` would be such a read, as far as its plan can be told before begin(): it can
+  // start now, and it is neither of the session whose chunk is set aside nor a fork of it (a fork saves
+  // what its base's read has reached, which between two layers of a chunk is no state of the session).
+  bool nest_ok(const Request& rq, uint64_t chunk_session) const {
+    const fe::SubmitHeader& h = rq.h;
+    if (Io::cancelled(rq) || !rq.spans.empty() || flying_.count(h.session_id) || !can_start(rq)) return false;
+    if (h.session_id == chunk_session || h.base_session_id == chunk_session) return false;
+    auto it = sess_.find(h.session_id);
+    if (it == sess_.end() && h.base_session_id) it = sess_.find(h.base_session_id);
+    const int n = (int)rq.prompt.size();
+    int q = 0;
+    if (it != sess_.end()) {
+      const Session& x = it->second;
+      if (!x.img_spans.empty()) return false;
+      const bool live = x.slot >= 0 && (it->first == h.session_id || !flying_.count(it->first)) &&
+                        fits(x.slot, need_clamped(rq));
+      q = choose(x, live, std::min(lcp(x.hist, rq.prompt), n - 1), n).q;
+    }
+    return weave::nest_fits(nest_rows(), n - q);
+  }
+
+  // DSGB10_PF_NEST. Between two layer slices of a long CED chunk, after the decode run that followed
+  // the last one: a short read that waits for a chunk, or the next submit when it is one, runs to its
+  // first token before the chunk goes on. The chunk's state stays in the first prefill buffers and its
+  // session live in its slot; the read's chunks run in the side buffers (kPfSide), with the decode runs
+  // between its slices as ever. Without this the request waits for the chunk's other layers and the
+  // decode runs between them. False: nothing to nest (the chunk's next slice is due).
+  bool nest() {
+    if ((ws_.decode_due && !rot_.empty()) || pending_replay_serial_ != 0 ||
+        !weave::nest_at(nest_rows(), owner_.ced, owner_.replay, owner_.pair, owner_.cancelled, owner_.rows,
+                        owner_.active ? owner_.next_layer : 0, owner_.end_layer, owner_.nest_layer))
+      return false;
+    auto own = reads_.begin();
+    for (; own != reads_.end(); ++own)
+      if (own->serial == owner_.serial) break;
+    if (own == reads_.end()) die("serve: slice owner serial=%llu missing from reads_", (unsigned long long)owner_.serial);
+    auto waiting = reads_.end();  // admitted between chunks, and a waited or aged pick gave the chunk to the long read
+    for (auto it = reads_.begin(); it != reads_.end(); ++it)
+      if (it != own && nestable(*it) && (waiting == reads_.end() || it->n - it->q < waiting->n - waiting->q)) waiting = it;
+    const uint64_t chunk_session = own->f.rq.h.session_id;
+    if (waiting == reads_.end()) {
+      if (!wait_.empty() || !ready_.empty()) return false;  // those come first, when the chunk has ended
+      const Request* next = io_.next_submit();
+      if (!next || !nest_ok(*next, chunk_session)) return false;
+    }
+    const double t0 = now_s();
+    const int at = owner_.next_layer, rows = owner_.rows;
+    const unsigned long long chunk_req = own->f.rq.h.req_id;
+    parked_ = owner_;
+    parked_.nest_layer = at;
+    owner_ = SliceOwner{};
+    parked_pf_ = ws_.pf;
+    ws_.pf = {};
+    unsigned long long req = 0;
+    nest_new_ = -1;
+    if (waiting != reads_.end()) {
+      nest_serial_ = waiting->serial;
+      req = waiting->f.rq.h.req_id, nest_new_ = waiting->n - waiting->q;
+    } else {
+      Event e;
+      bool got = false;
+      while (!got && io_.pop(e, 0)) {  // the releases before it, as the loop takes them
+        if (e.release) {
+          if (flying_.count(e.session)) later_.insert(e.session);
+          else release(e.session);
+        } else if (!e.rq.conn->dead) {
+          got = true;
+        }
+      }
+      if (got && !nest_ok(e.rq, chunk_session)) {  // a release before it changed its plan
+        ready_.push_back(std::move(e.rq));
+      } else if (got) {
+        req = e.rq.h.req_id;
+        start(std::move(e.rq));  // nest_serial_: its read, when it does fit (start); a whole read is over here
+      }
+    }
+    while (!g_stop && nest_serial_ != 0 &&
+           std::any_of(reads_.begin(), reads_.end(), [this](const Read& r) { return r.serial == nest_serial_; })) {
+      sweep();
+      weave();
+    }
+    if (g_stop) drain_owner_for_stop();  // the nested read's slices in progress, in the side buffers
+    ws_.pf = parked_pf_;
+    owner_ = parked_;
+    parked_ = SliceOwner{};
+    nest_serial_ = 0;
+    if (!rot_.empty()) ws_.decode_due = true;  // the requests decoding, then the chunk's next slice
+    if (nest_new_ >= 0)
+      std::printf("serve: req %llu ran inside req %llu's chunk of %d rows, at layer %d: %d new rows, %.1f ms\n", req,
+                  chunk_req, rows, at, nest_new_, 1e3 * (now_s() - t0));
+    return true;
+  }
+
   // With reads in progress: a chunk of one of them, then a run of the requests decoding that the
   // interleave pauses after weave_ms (run, due), and so on (weave.h: which read, and what is next); the
   // loop takes the front-end's frames between the two, so a request that arrives waits for one chunk at
@@ -1351,6 +1459,17 @@ class Server {
       }
       ws_.decode_due = true;
       if (chunk(*it, has_decoders)) settle(it);
+      return;
+    }
+    if (parked_.active) {  // DSGB10_PF_NEST: the nested read's chunk, of all its rows (nest)
+      auto it = reads_.begin();
+      for (; it != reads_.end(); ++it)
+        if (it->serial == nest_serial_) break;
+      if (it == reads_.end()) return;
+      it->picked = ++ws_.picks;
+      it->again = false;
+      ws_.decode_due = true;
+      if (chunk(*it, has_decoders, nest_rows())) settle(it);
       return;
     }
     const bool fair = has_decoders && fair_weave();
@@ -1917,6 +2036,7 @@ class Server {
                 ((first_slice && owner_.pc_fresh) ? kPfFresh : 0);
       c.next = (last_slice && !owner_.cancelled) ? owner_.next_rows : 0;
     }
+    if (parked_.active) c.flags |= kPfSide;
     const bool sl_trace = gap_trace_lvl() > 0;
     const double t_sl0 = (sl_trace || join || measure) ? now_s() : 0.0;
     uint64_t k = ~0ull;
@@ -2054,7 +2174,7 @@ class Server {
       c.slot = s;
       c.pos0 = n;
       c.rows = kReplay;
-      c.flags = kPfCed | kPfSample | kPfReplayOnly;
+      c.flags = kPfCed | kPfSample | kPfReplayOnly | (parked_.active ? kPfSide : 0);
       c.sp = f.sp;
       c.handle = S->h;
       if (r.end_snap) c.snaps[c.n_snaps++] = n;
@@ -2135,7 +2255,8 @@ class Server {
           S->w = std::max(S->w, pos + R + (m_.spec() ? std::max(dspark::draft_rows(), dspark::draft_rows_batch()) : 0));  // its draft's block keys
         } else {
           c.op = kCmdPrefill;
-          c.flags = ((last && !split_replay) ? kPfSample : 0) | (ced ? kPfCed : 0) | (pc.fresh ? kPfFresh : 0);
+          c.flags = ((last && !split_replay) ? kPfSample : 0) | (ced ? kPfCed : 0) | (pc.fresh ? kPfFresh : 0) |
+                    (parked_.active ? kPfSide : 0);
           const int rest = n - pos - R;
           // The next chunk's Engram lookups start now, when it comes next (weave.h): they run while this
           // chunk computes. A run of the requests decoding may come between the two; they are done by then.
@@ -2488,7 +2609,7 @@ class Server {
       const auto it = sess_.find(f.rq.h.session_id);
       const int need = need_clamped(f.rq);
       const bool live = it != sess_.end() && it->second.slot >= 0 && fits(it->second.slot, need);
-      if (!live && (owner_.active || pending_replay_serial_ != 0 || pick_slot(keep, need) < 0)) {
+      if (!live && (owner_.active || parked_.active || pending_replay_serial_ != 0 || pick_slot(keep, need) < 0)) {
         later.push_back(std::move(f));
         continue;
       }
@@ -2540,7 +2661,8 @@ class Server {
     weave_until_ = reads_.empty() ? 0 : now_s() + 1e-3 * o_.weave_ms;
     const int bs = std::min<int>((int)fl.size(), 16);
     const double est_step = weave_step_ms_[bs] > 0 ? weave_step_ms_[bs] : (bs == 1 ? 26.0 : 38.0);
-    const int planned_steps = (owner_.active || pending_replay_serial_ != 0 || (pf_deadline_on() && deadline_.pending)) ? 1
+    const int planned_steps = (owner_.active || parked_.active || pending_replay_serial_ != 0 ||
+                               (pf_deadline_on() && deadline_.pending)) ? 1
                               : !reads_.empty() && o_.weave_ms > 0
                                   ? std::clamp((int)std::lround((double)o_.weave_ms / est_step), 1, 6)
                               : grace_until_ > 0 ? 2
@@ -2554,7 +2676,8 @@ class Server {
     weave_until_ = 0;
     // the interleave: a run that a new request cut short is not the run after a chunk (weave.h): the next is.
     // Must also clear decode_due while pending_replay_serial_ != 0 because loop() skips io_.pop() until replay finishes.
-    const bool interrupted = !owner_.active && pending_replay_serial_ == 0 && io_.next_submit() && grace_until_ <= 0;
+    const bool interrupted = !owner_.active && !parked_.active && pending_replay_serial_ == 0 && io_.next_submit() &&
+                             grace_until_ <= 0;
     ws_.after_run(interrupted, !reads_.empty() && fair_weave());
     std::vector<Flight> paused;
     for (size_t k = 0; k < fl.size(); ++k) {
@@ -2594,7 +2717,7 @@ class Server {
     c.limit = m_.slot_ctx(S->slot);
     const int pos_end_solo = (int)std::min<int64_t>(c.limit, (int64_t)pos + c.max_new);
     int rr = o_.spec ? valid_cont(f, S->slot, pos, pos_end_solo) : 0;
-    if (rr > 1 && pf_deadline_on() && (owner_.active || deadline_.pending)) {
+    if (rr > 1 && pf_deadline_on() && (owner_.active || parked_.active || deadline_.pending)) {
       const double dl_ref = deadline_.oldest_enqueue_s > 0.0 ? deadline_.oldest_enqueue_s : last_decode_out_s_;
       if (dl_ref > 0.0) {
         const double elapsed_ms = 1e3 * std::max(0.0, now_s() - dl_ref);
@@ -2743,8 +2866,8 @@ class Server {
         uint32_t cap_us = model::batch_max_step_us(n);
         const bool use_dl = pf_deadline_on() && deadline_.pending;
         const double dl_ref = use_dl ? (deadline_.oldest_enqueue_s > 0.0 ? deadline_.oldest_enqueue_s : last_decode_out_s_)
-                                     : (owner_.active ? last_decode_out_s_ : 0.0);
-        if ((owner_.active || use_dl) && dl_ref > 0.0) {
+                                     : (owner_.active || parked_.active ? last_decode_out_s_ : 0.0);
+        if ((owner_.active || parked_.active || use_dl) && dl_ref > 0.0) {
           const double elapsed_ms = 1e3 * std::max(0.0, now_s() - dl_ref);
           const uint32_t budget_us = pf_target_us() > pf_guard_us() ? pf_target_us() - pf_guard_us() : 0u;
           const double slack_ms = 1e-3 * (double)budget_us - elapsed_ms;
@@ -2818,7 +2941,8 @@ class Server {
           pf_rows = owner_.rows;
           pf_lbeg = owner_.next_layer;
         }
-      } else if ((ramp_mode == 2 || (ramp_shadow && ramp_mode == 0)) && (pf_slice_mask() & 1) && !reads_.empty() &&
+      } else if (!parked_.active && (ramp_mode == 2 || (ramp_shadow && ramp_mode == 0)) && (pf_slice_mask() & 1) &&
+                 !reads_.empty() &&
                  !pending_admission() && pf_due_first_on() && grace_until_ <= 0) {
         const auto it = weave::pick(reads_.begin(), reads_.end(), ws_.picks + 1);
         const bool may_pair = model::pf_segment() == 2 && reads_.size() >= 2 && rot_.size() <= 14 &&
@@ -3064,6 +3188,7 @@ class Server {
         }
         continue;  // finish-on-cancel: hold read & live slot until started logical piece completes
       }
+      if (parked_.active && cur->serial == parked_.serial) continue;  // seen when its chunk goes on (step_owner)
       if (Io::cancelled(cur->f.rq)) settle(cur);
     }
     for (auto it = wait_.begin(); it != wait_.end();) {
@@ -3223,8 +3348,15 @@ class Server {
     weave::Last pf_after{};
     bool cancelled = false;
     bool cancelled2 = false;
+    int nest_layer = -1;  // DSGB10_PF_NEST: its next layer when it was last set aside
   };
   SliceOwner owner_{};
+  // DSGB10_PF_NEST (nest): a long chunk set aside between two of its layers, the read that runs
+  // meanwhile, and what the first prefill buffers hold (ws_.pf is the side buffers' until the chunk goes on)
+  SliceOwner parked_{};
+  uint64_t nest_serial_ = 0;
+  int nest_new_ = -1;  // its new rows; -1: the submit did not fit after all
+  weave::Last parked_pf_{};
   double last_decode_out_s_ = 0.0;
   uint64_t pending_replay_serial_ = 0;  // serial of read awaiting standalone CED replay phase
   std::deque<Request> held_, ready_, wait_;  // submits for a session in flight; those let go when it ended;

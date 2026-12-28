@@ -147,6 +147,9 @@ struct Store::Impl {
   // ahead of a prefill chunk's. Unset, a step that follows a chunk's first slice waits for every read of
   // the chunk's two layers (8192 rows: about 100 ms). The records and the outputs are the same.
   bool decode_first = false;
+  // With DSGB10_PF_NEST=N too, a nested read's request (n_pos <= N) goes ahead in the same way: it runs
+  // between the layer slices of a long chunk, whose lookups (and its next chunk's) may still be in flight.
+  int first_rows = 64;
   std::atomic<bool> hinted{false};
   uint32_t hint[kLayers * kCols];
   unsigned hint_reads = 0;
@@ -209,6 +212,8 @@ struct Store::Impl {
     prefetch_on = (!pf || std::atoi(pf)) && !two_part && cfg.read_batch == 1 && cache.idx.slots();
     const char* df = std::getenv("DSGB10_ENGRAM_DECODE_FIRST");
     decode_first = df && std::strcmp(df, "1") == 0;
+    const char* nest = std::getenv("DSGB10_PF_NEST");
+    if (nest && std::atoi(nest) > 64) first_rows = std::atoi(nest);
     worker = std::thread([this] { run(); });
   }
 
@@ -479,7 +484,7 @@ struct Store::Impl {
     if (decode_first)
       for (uint32_t qi = q_scan; qi != tail; qi++) {
         const Active& a = q[qi % kQ];
-        if (a.scanned || a.r.n_pos > 64) continue;
+        if (a.scanned || a.r.n_pos > first_rows) continue;
         if (!scan_one(qi, true, n, did)) break;
       }
     while (q_scan != tail) {

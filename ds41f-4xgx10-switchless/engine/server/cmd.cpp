@@ -147,7 +147,23 @@ model::Ctl to_ctl(const Cmd& c) {
   return t;
 }
 
+namespace {
+// DSGB10_PF_NEST: a command's prefill calls in the side buffers. What they launched keeps its own
+// buffers' addresses, so the first set is the current one again as soon as they return.
+struct SideBuffers {
+  model::Model& m;
+  const bool on;
+  SideBuffers(model::Model& model, bool side) : m(model), on(side) {
+    if (on) m.prefill_side(true);
+  }
+  ~SideBuffers() {
+    if (on) m.prefill_side(false);
+  }
+};
+}  // namespace
+
 uint64_t run_prefill(model::Model& m, const Cmd& c) {
+  const SideBuffers side(m, (c.flags & kPfSide) != 0);
   const std::vector<int> snaps(c.snaps, c.snaps + c.n_snaps);
   if (c.flags & kPfReplayOnly)
     return m.prefill_ced_replay(c.pos0, c.sp, c.handle, snaps, c.pf_lbeg, c.pf_lend);

@@ -2187,7 +2187,7 @@ RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows) {
   c.ag_piece = piece ? piece : (channel_cap & ~63u);
   c.v17_flags = v17_config_flags();
   dsk::moe_init();
-  c.v18_flags = v18_config_flags();
+  c.v18_flags = v18_config_flags() | (uint32_t(pf_nest_rows() / 128) << 20);
   return c;
 }
 
@@ -2220,6 +2220,17 @@ bool pf_engram_yield() {
   static const char* const v = getenv("DSGB10_PF_ENGRAM_YIELD");
   static const bool on = v && strcmp(v, "1") == 0;
   return on;
+}
+
+int pf_nest_rows() {
+  if constexpr (kRanks != 4) return 0;
+  static const int rows = [] {
+    const int v = parse_strict_int_env("DSGB10_PF_NEST", 0);
+    if (v != 0 && (v < 128 || v > 2048 || v % 128 != 0))
+      die("DSGB10_PF_NEST=%d: expected 0, or a multiple of 128 in 128..2048", v);
+    return v;
+  }();
+  return rows;
 }
 
 uint32_t Model::post_bind_flags() const {
