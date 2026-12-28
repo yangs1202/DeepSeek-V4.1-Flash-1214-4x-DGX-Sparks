@@ -84,19 +84,14 @@ constexpr int tail_slice_end(int begin, int rows, int end_layer, uint64_t no_yie
 // DSGB10_PF_NEST=cap. A long CED encoder chunk is set aside at a layer boundary so that a short read
 // (at most `cap` new rows) runs first, in a second set of prefill buffers: the request no longer waits
 // for the chunk's other layers and the decode runs between them. Not for a chunk the short read could
-// follow soon anyway (kNestLeft layers left). A burst: the reads that wait run one after another while
-// the chunk is set aside, kNestRun at most (nest_more); the chunk then advances kNestGap layers for
-// each of them before it is set aside again, and kNestChunk reads run inside one chunk at most, so
-// that a stream of short reads leaves it at least half of the time.
-constexpr int kNestGap = 4, kNestLeft = 3, kNestRun = 3, kNestChunk = 5;
+// follow soon anyway (kNestLeft layers left), and the chunk advances kNestGap layers between two
+// nests, so that a stream of short reads leaves it at least half of the time.
+constexpr int kNestGap = 4, kNestLeft = 3;
 constexpr bool nest_at(int cap, bool ced, bool replay, bool pair, bool cancelled, int rows, int next_layer,
-                       int end_layer, int last_nest_layer, int last_nest_reads = 1, int chunk_reads = 0) {
+                       int end_layer, int last_nest_layer) {
   return cap > 0 && ced && !replay && !pair && !cancelled && rows > cap && next_layer > 0 &&
-         end_layer - next_layer >= kNestLeft && chunk_reads < kNestChunk &&
-         (last_nest_layer < 0 || next_layer - last_nest_layer >= kNestGap * (last_nest_reads > 1 ? last_nest_reads : 1));
+         end_layer - next_layer >= kNestLeft && (last_nest_layer < 0 || next_layer - last_nest_layer >= kNestGap);
 }
-// Whether one more read runs while the chunk is set aside: `ran` did, `chunk_reads` inside this chunk in all.
-constexpr bool nest_more(int ran, int chunk_reads) { return ran < kNestRun && chunk_reads < kNestChunk; }
 // The reads that may run in the side buffers: one chunk of text rows, not begun.
 constexpr bool nest_fits(int cap, int new_rows) { return new_rows >= 1 && new_rows <= cap; }
 

@@ -553,39 +553,20 @@ static bool nest_policy() {
   if (nest_fits(kCap, 0) || !nest_fits(kCap, 1) || !nest_fits(kCap, kCap) || nest_fits(kCap, kCap + 1) ||
       nest_fits(0, 1))
     return false;
-  if (nest_at(kCap, true, false, false, false, 8192, 5 + 2 * kNestGap - 1, 20, 5, 2) ||  // for each read of the last one
-      !nest_at(kCap, true, false, false, false, 8192, 5 + 2 * kNestGap, 20, 5, 2) ||
-      !nest_at(kCap, true, false, false, false, 8192, 5 + kNestGap, 20, 5, 0))           // none ran then: as for one
-    return false;
-  if (!nest_at(kCap, true, false, false, false, 8192, 12, 20, 5, 1, kNestChunk - 1) ||   // reads inside one chunk
-      nest_at(kCap, true, false, false, false, 8192, 12, 20, 5, 1, kNestChunk))
-    return false;
-  if (!nest_more(0, 0) || !nest_more(kNestRun - 1, kNestRun - 1) || nest_more(kNestRun, kNestRun) ||
-      !nest_more(1, kNestChunk - 1) || nest_more(1, kNestChunk))
-    return false;
-  // `burst`: a short read always waits (kNestRun run each time); else one arrives at each boundary.
-  for (const bool burst : {false, true}) {
-    int own_ms = 0, nested_ms = 0, nests = 0, last = -1, ran = 1, longest_wait_ms = 0, since_ms = 0;
-    for (int layer = 0; layer < 20;) {
-      own_ms += 35 + 45, since_ms += 35 + 45;
-      ++layer;
-      if (layer < 20 && nest_at(kCap, true, false, false, false, 8192, layer, 20, last, ran, nests)) {
-        longest_wait_ms = std::max(longest_wait_ms, since_ms);
-        ran = 0;
-        do nested_ms += 300, ++nests, ++ran;
-        while (burst && nest_more(ran, nests));
-        last = layer, since_ms = 0;
-      }
+  int own_ms = 0, nested_ms = 0, nests = 0, last = -1, longest_wait_ms = 0, since_ms = 0;
+  for (int layer = 0; layer < 20;) {
+    own_ms += 35 + 45, since_ms += 35 + 45;
+    ++layer;
+    if (layer < 20 && nest_at(kCap, true, false, false, false, 8192, layer, 20, last)) {
+      longest_wait_ms = std::max(longest_wait_ms, since_ms);
+      nested_ms += 300, ++nests, last = layer, since_ms = 0;
     }
-    // The chunk keeps at least half of the time (1,600 ms for the whole chunk without nesting), and a
-    // short read waits kNestGap slices for each read of the last nest at most.
-    std::printf("synthetic nest burst=%d chunk_ms=%d nested_ms=%d nests=%d longest_wait_ms=%d\n", burst, own_ms,
-                nested_ms, nests, longest_wait_ms);
-    if (nests != kNestChunk || 2 * own_ms < own_ms + nested_ms ||
-        longest_wait_ms != (burst ? kNestRun : 1) * kNestGap * (35 + 45))
-      return false;
   }
-  return true;
+  // The chunk keeps at least half of the time, and a short read waits kNestGap slices at most
+  // (1,600 ms for the whole chunk without nesting).
+  std::printf("synthetic nest chunk_ms=%d nested_ms=%d nests=%d longest_wait_ms=%d\n", own_ms, nested_ms, nests,
+              longest_wait_ms);
+  return nests == 5 && 2 * own_ms >= own_ms + nested_ms && longest_wait_ms == kNestGap * (35 + 45);
 }
 
 // The fair budget on one layer's cost. Fixed costs from the production regression (7 ms + 3.46 us
