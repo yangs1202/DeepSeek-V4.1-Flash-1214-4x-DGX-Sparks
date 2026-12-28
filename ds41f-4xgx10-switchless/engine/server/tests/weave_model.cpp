@@ -477,6 +477,105 @@ static bool fair_replay() {
   return true;
 }
 
+// DSGB10_PF_ENGRAM_YIELD: no layer is held back. Above 2048 rows every slice is one layer, the
+// Engram layers 1 and 14 included, and the widest slice is the normal step. Off keeps the mask.
+static bool engram_yield_slices() {
+  using namespace srv::weave;
+  constexpr uint64_t kMask = (1ull << 1) | (1ull << 14);
+  if (no_yield_layers(false, kMask) != kMask || no_yield_layers(true, kMask) != 0) return false;
+  const uint64_t open = no_yield_layers(true, kMask);
+  if (slice_end(true, false, 0, 12288, 20, open) != 1 || slice_end(true, false, 1, 12288, 20, open) != 2 ||
+      slice_end(true, false, 13, 12288, 20, open) != 14 || slice_end(true, false, 14, 12288, 20, open) != 15 ||
+      slice_end(true, false, 12, 2048, 20, open) != 14 || slice_end(true, false, 7, 512, 20, open) != 14 ||
+      slice_end(false, true, 20, 128, 40, open) != 30 || slice_end(false, false, 10, 64, 40, open) != 20)
+    return false;
+  // A tail join waits for a measured slice holding an Engram layer (serve.cpp tail_end).
+  if (covers_layers(kMask, 0, 1) || !covers_layers(kMask, 1, 2) || !covers_layers(kMask, 0, 2) ||
+      covers_layers(kMask, 2, 14) || !covers_layers(kMask, 13, 15) || covers_layers(kMask, 15, 20) ||
+      covers_layers(kMask, 3, 3))
+    return false;
+  for (int rows : {1, 64, 512, 2048, 2049, 3072, 4096, 8192, 12288, 16384}) {
+    int on = 0, off = 0, widest_on = 0, widest_off = 0;
+    bool at1 = false, at14 = false;
+    for (int l = 0; l < 20; ++on) {
+      const int next = slice_end(true, false, l, rows, 20, open);
+      if (next <= l || next > 20 || on > 20) return false;
+      widest_on = std::max(widest_on, next - l);
+      at1 |= next == 1, at14 |= next == 14;
+      l = next;
+    }
+    for (int l = 0; l < 20; ++off) {
+      const int next = slice_end(true, false, l, rows, 20, kMask);
+      widest_off = std::max(widest_off, next - l);
+      l = next;
+    }
+    if (widest_on != std::clamp(4096 / rows, 1, 7) || on < off) return false;
+    if (rows > 2048 && (on != 20 || !at1 || !at14 || off != 18 || widest_off != 2)) return false;
+  }
+  // Tail joins may now pair any two layers, but never three.
+  for (int rows : {2049, 2500, 3072}) {
+    int paired = 0;
+    for (int l = 0; l < 20; ++paired) {
+      const int next = tail_slice_end(l, rows, 20, open, 100, 10, 40, 50);
+      if (next != std::min(20, l + 2)) return false;
+      l = next;
+    }
+    if (paired != 10) return false;
+  }
+  return tail_slice_end(13, 2500, 20, open, 100, 11, 40, 50) == 14 &&
+         tail_slice_end(0, 6400, 20, open, 90000, 0, 38000, 52000, true) == 2 &&
+         tail_slice_end(0, 6400, 20, open, 90000, 1, 38000, 52000, true) == 1;
+}
+
+// The fair budget on one layer's cost. Fixed costs from the production regression (7 ms + 3.46 us
+// per row and layer, Engram layers alike), not a GPU benchmark: a solo decoder (26 ms step) keeps
+// 8192-row chunks; a batch (62 ms step, 28 ms of slack) lifts chunks off the 2048-row floor.
+static bool engram_yield_budget() {
+  using namespace srv::weave;
+  if (layer_us_per_row(70600, 8192) != 5 || layer_us_per_row(28172, 2048) != 7 ||
+      layer_us_per_row(1, 8192) != 1 || layer_us_per_row(16384, 8192) != 1 || layer_us_per_row(16385, 8192) != 2 ||
+      layer_us_per_row(UINT32_MAX, 2048) != 1048576 || layer_us_per_row(100, 0) != 0 ||
+      layer_us_per_row(0, 8192) != 1) return false;
+  const FairBudget solo{96000, 6000, 0, 26000}, batch{96000, 6000, 0, 62000};
+  if (solo.rows(8192, 9) != 7040 || solo.rows(8192, layer_us_per_row(70600, 8192)) != 8192) return false;
+  if (batch.slack_us() != 28000 || batch.rows(8192, 14) != 2048 ||
+      batch.rows(8192, layer_us_per_row(28172, 2048)) != 3968) return false;
+  constexpr uint64_t kMask = (1ull << 1) | (1ull << 14);
+  auto layer_us = [](int rows) { return 7000 + rows * 346 / 100; };
+  for (const bool batched : {false, true})
+    for (int n : {60000, 146847}) {
+      const FairBudget& b = batched ? batch : solo;
+      int chunks[2] = {}, peak[2] = {};
+      uint64_t gpu[2] = {};
+      for (bool on : {false, true}) {
+        uint32_t pair_pr = 8, layer_pr = 4;  // serve.cpp Read's initial estimates
+        for (int rem = n; rem > 0; ++chunks[on]) {
+          const int cap = b.rows(8192, on ? layer_pr : pair_pr);
+          const int rows = std::min(rem, ced_chunk_rows(rem, cap, 128));
+          uint32_t pair_us = 0;
+          for (int l = 0; l < 20;) {
+            const int end = slice_end(true, false, l, rows, 20, no_yield_layers(on, kMask));
+            const int us = (end - l) * layer_us(rows);
+            gpu[on] += us, peak[on] = std::max(peak[on], us);
+            if (end < 20 && rows >= 2048) pair_us = std::max<uint32_t>(pair_us, 2 * us / (end - l));
+            l = end;
+          }
+          if (rows >= 2048 && pair_us) {
+            pair_pr = std::max(1u, (pair_us + rows - 1) / rows);
+            if (on) layer_pr = layer_us_per_row(pair_us, rows);
+          }
+          rem -= rows;
+        }
+      }
+      std::printf("synthetic engram_yield slack_us=%u rows=%d chunks=%d->%d encoder_ms=%llu->%llu peak_us=%d->%d\n",
+                  b.slack_us(), n, chunks[0], chunks[1], (unsigned long long)gpu[0] / 1000,
+                  (unsigned long long)gpu[1] / 1000, peak[0], peak[1]);
+      if (chunks[1] > chunks[0] || gpu[1] > gpu[0] || peak[1] > 36000 || peak[1] >= peak[0]) return false;
+      if (batched && (2 * chunks[1] > chunks[0] || 4 * gpu[1] > 3 * gpu[0])) return false;
+    }
+  return true;
+}
+
 static bool decode_budget() {
   using namespace srv::weave;
   if (!DecodeBudget::fits_long_read(10, 8320, 8192, 128) ||
@@ -569,6 +668,7 @@ int main() {
       !decode_replay(420, true) || !decode_replay(420, true, true))
     return std::printf("decode budget failed\n"), 1;
   if (!fair_turns() || !fair_replay()) return std::printf("fair scheduling failed\n"), 1;
+  if (!engram_yield_slices() || !engram_yield_budget()) return std::printf("engram yield failed\n"), 1;
   if (!local_pair_rewind()) return std::printf("local_pair_rewind failed\n"), 1;
   if (!slice_boundaries()) return std::printf("slice_boundaries failed\n"), 1;
   if (!tail_slices()) return std::printf("tail_slices failed\n"), 1;

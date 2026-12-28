@@ -460,5 +460,8 @@ bool pf_local_pair();
 // level-2 cold-vs-warm bit-equality never mixes MXFP8 (n>=256) and BF16 (n<256) wo_a.
 bool pf_woa_fp8();
 int pf_scratch();
+// DSGB10_PF_ENGRAM_YIELD=1 (TP4 only): with the fair weave, rank 0 may end CED encoder slices before
+// the Engram layers. Startup compares it across ranks (RankConfig::pf_layout_flags bit 31).
+bool pf_engram_yield();
 
 }  // namespace model

@@ -46,6 +46,26 @@ constexpr int slice_end(bool ced, bool replay, int begin, int rows, int end_laye
   return end;
 }
 
+// DSGB10_PF_ENGRAM_YIELD (TP4 fair weave): the Engram layers yield like the others. A slice ending
+// before one skips its early all-gather and the next slice gathers first (prefill.cu, allow_pre_engram).
+constexpr uint64_t no_yield_layers(bool engram_yield, uint64_t engram_layers) {
+  return engram_yield ? 0 : engram_layers;
+}
+
+// Above 2048 rows every slice is then a single layer: FairBudget::rows() takes the measured
+// two-layer cost per row halved, rounded up.
+constexpr uint32_t layer_us_per_row(uint32_t pair_us, int rows) {
+  return rows > 0 ? std::max<uint32_t>(1, uint32_t((uint64_t(pair_us) + 2ull * rows - 1) / (2ull * rows))) : 0;
+}
+
+// Whether [begin, end) holds one of the layers. With DSGB10_PF_ENGRAM_YIELD a chunk's first slice is
+// [0,1), so tail joins wait until a measured slice covered an Engram layer.
+constexpr bool covers_layers(uint64_t layers, int begin, int end) {
+  for (int l = std::max(0, begin); l < end && l < 64; ++l)
+    if ((layers >> l) & 1) return true;
+  return false;
+}
+
 constexpr bool tail_rows(int rows) { return rows >= 2049 && rows <= 3072; }
 
 // Only join two single-layer slices, reserving time for the pending decode

@@ -122,6 +122,7 @@ struct Store::Impl {
     uint64_t key = kNoKey;
     uint32_t waiters = kNone;  // head of the waiter list
     uint32_t next = kNone;     // pending FIFO link
+    bool queued = false;       // on the pending FIFO: no read issued yet
   };
   std::vector<Miss> misses;
   std::vector<uint32_t> free_misses;
@@ -142,6 +143,10 @@ struct Store::Impl {
   // One optional position, published by the same producer as demand.
   // Only row IDs cross threads. No pointers into a session or output ring.
   bool prefetch_on = false;
+  // DSGB10_ENGRAM_DECODE_FIRST=1: a decode step's request (n_pos <= 64) is scanned and its reads are issued
+  // ahead of a prefill chunk's. Unset, a step that follows a chunk's first slice waits for every read of
+  // the chunk's two layers (8192 rows: about 100 ms). The records and the outputs are the same.
+  bool decode_first = false;
   std::atomic<bool> hinted{false};
   uint32_t hint[kLayers * kCols];
   unsigned hint_reads = 0;
@@ -202,6 +207,8 @@ struct Store::Impl {
     cache.init(cfg.cache_bytes, cfg.prefault_cache);
     const char* pf = std::getenv("DSGB10_ENGRAM_PREFETCH");
     prefetch_on = (!pf || std::atoi(pf)) && !two_part && cfg.read_batch == 1 && cache.idx.slots();
+    const char* df = std::getenv("DSGB10_ENGRAM_DECODE_FIRST");
+    decode_first = df && std::strcmp(df, "1") == 0;
     worker = std::thread([this] { run(); });
   }
 
@@ -380,76 +387,108 @@ struct Store::Impl {
     return true;
   }
 
+  // The pending FIFO: a prefill chunk's misses at the tail, a decode step's (front) at the head.
+  void pend_push(uint32_t mi, bool front) {
+    Miss& m = misses[mi];
+    m.queued = true;
+    if (front) {
+      m.next = pend_head;
+      pend_head = mi;
+      if (pend_tail == kNone) pend_tail = mi;
+    } else {
+      m.next = kNone;
+      if (pend_tail == kNone) pend_head = mi;
+      else misses[pend_tail].next = mi;
+      pend_tail = mi;
+    }
+  }
+  // A decode step joined a miss that still waits on the FIFO: its read goes first.
+  void pend_to_front(uint32_t mi) {
+    if (pend_head == mi) return;
+    uint32_t prev = pend_head;
+    while (prev != kNone && misses[prev].next != mi) prev = misses[prev].next;
+    if (prev == kNone) die("engram: queued miss %u is not on the pending FIFO", mi);
+    misses[prev].next = misses[mi].next;
+    if (pend_tail == mi) pend_tail = prev;
+    misses[mi].next = pend_head;
+    pend_head = mi;
+  }
+
+  struct ScanCount {
+    uint64_t lookups = 0, hits = 0, joined = 0;
+  };
+  // Resolves the remaining cells of request qi. False when resources ran out before its last cell.
+  bool scan_one(uint32_t qi, bool front, ScanCount& n, bool& did) {
+    Active& a = q[qi % kQ];
+    const Request& r = a.r;
+    for (; a.p < r.n_pos; a.p++, a.c = 0) {
+      const uint32_t* ids = r.ids + (size_t(a.p) * kLayers + r.layer) * kCols;
+      for (; a.c < kCols; a.c++) {
+        const uint32_t row = ids[a.c];
+        uint8_t* dest;
+        if (cfg.rank >= 0) {
+          if (sp.owner(r.layer, row) != cfg.rank) continue;
+          dest = r.out + size_t(a.k) * kRowBytes;
+        } else {
+          dest = r.out + (size_t(a.p) * kCols + a.c) * kRowBytes;
+        }
+        const uint64_t key = key_of(r.layer, row);
+        const bool decode = r.n_pos <= 64;
+        if (const uint8_t* hit = cache.find(key, decode)) {
+          std::memcpy(dest, hit, kRowBytes);
+          n.hits++;
+        } else {
+          if (free_waiters.empty()) return false;
+          uint32_t mi = inflight.find(key, [this](uint32_t i) { return misses[i].key; });
+          if (mi == kNone) {
+            if (free_misses.empty()) return false;
+            mi = free_misses.back();
+            free_misses.pop_back();
+            Miss& m = misses[mi];
+            m.key = key;
+            m.waiters = kNone;
+            inflight.insert(key, mi);
+            pend_push(mi, front);
+          } else {
+            n.joined++;
+            if (front && misses[mi].queued) pend_to_front(mi);
+          }
+          const uint32_t wi = free_waiters.back();
+          free_waiters.pop_back();
+          waiters[wi] = {dest, qi, misses[mi].waiters};
+          misses[mi].waiters = wi;
+          a.pending++;
+        }
+        n.lookups++;
+        a.k++;
+        did = true;
+      }
+    }
+    a.scanned = true;
+    did = true;
+    if (a.pending == 0) complete(a);
+    return true;
+  }
+
   // Resolves the cells of requests in order until resources run out. Returns true on progress.
+  // decode_first: the decode steps' requests behind an unfinished one are resolved before it.
   bool scan() {
     bool did = false;
     const uint32_t tail = q_tail.load(std::memory_order_acquire);
-    uint64_t lookups = 0, hits = 0, joined = 0;
-    while (q_scan != tail) {
-      Active& a = q[q_scan % kQ];
-      const Request& r = a.r;
-      bool blocked = false;
-      for (; a.p < r.n_pos && !blocked; a.p++, a.c = 0) {
-        const uint32_t* ids = r.ids + (size_t(a.p) * kLayers + r.layer) * kCols;
-        for (; a.c < kCols; a.c++) {
-          const uint32_t row = ids[a.c];
-          uint8_t* dest;
-          if (cfg.rank >= 0) {
-            if (sp.owner(r.layer, row) != cfg.rank) continue;
-            dest = r.out + size_t(a.k) * kRowBytes;
-          } else {
-            dest = r.out + (size_t(a.p) * kCols + a.c) * kRowBytes;
-          }
-          const uint64_t key = key_of(r.layer, row);
-          const bool decode = r.n_pos <= 64;
-          if (const uint8_t* hit = cache.find(key, decode)) {
-            std::memcpy(dest, hit, kRowBytes);
-            hits++;
-          } else {
-            if (free_waiters.empty()) {
-              blocked = true;
-              break;
-            }
-            uint32_t mi = inflight.find(key, [this](uint32_t i) { return misses[i].key; });
-            if (mi == kNone) {
-              if (free_misses.empty()) {
-                blocked = true;
-                break;
-              }
-              mi = free_misses.back();
-              free_misses.pop_back();
-              Miss& m = misses[mi];
-              m.key = key;
-              m.waiters = kNone;
-              m.next = kNone;
-              inflight.insert(key, mi);
-              if (pend_tail == kNone) pend_head = mi;
-              else misses[pend_tail].next = mi;
-              pend_tail = mi;
-            } else {
-              joined++;
-            }
-            const uint32_t wi = free_waiters.back();
-            free_waiters.pop_back();
-            waiters[wi] = {dest, q_scan, misses[mi].waiters};
-            misses[mi].waiters = wi;
-            a.pending++;
-          }
-          lookups++;
-          a.k++;
-          did = true;
-        }
-        if (blocked) break;
+    ScanCount n;
+    if (decode_first)
+      for (uint32_t qi = q_scan; qi != tail; qi++) {
+        const Active& a = q[qi % kQ];
+        if (a.scanned || a.r.n_pos > 64) continue;
+        if (!scan_one(qi, true, n, did)) break;
       }
-      if (blocked) break;
-      a.scanned = true;
-      did = true;
-      if (a.pending == 0) complete(a);
+    while (q_scan != tail) {
+      if (!q[q_scan % kQ].scanned && !scan_one(q_scan, false, n, did)) break;
       q_scan++;
     }
-    st_lookups.fetch_add(lookups, std::memory_order_relaxed);
-    st_hits.fetch_add(hits, std::memory_order_relaxed);
-    st_joined.fetch_add(joined, std::memory_order_relaxed);
+    st_lookups.fetch_add(n.lookups, std::memory_order_relaxed);
+    st_hits.fetch_add(n.hits, std::memory_order_relaxed);
+    st_joined.fetch_add(n.joined, std::memory_order_relaxed);
     retire();
     return did;
   }
@@ -485,7 +524,7 @@ struct Store::Impl {
         free_slots.pop_back();
         free_misses.pop_back();
         // scan() promotes by attaching a real waiter to this exact key.
-        misses[mi] = {key, kNone, kNone};
+        misses[mi] = {key, kNone, kNone, false};
         inflight.insert(key, mi);
         Slot& s = slots[si];
         s.miss = mi;
@@ -513,6 +552,7 @@ struct Store::Impl {
       const uint32_t mi = pend_head;
       pend_head = misses[mi].next;
       if (pend_head == kNone) pend_tail = kNone;
+      misses[mi].queued = false;
       const uint32_t si = free_slots.back();
       free_slots.pop_back();
       Slot& s = slots[si];
@@ -599,9 +639,7 @@ struct Store::Impl {
           if (m.waiters == kNone) {
             release_miss(s.miss);
           } else {
-            m.next = pend_head;
-            pend_head = s.miss;
-            if (pend_tail == kNone) pend_tail = s.miss;
+            pend_push(s.miss, true);
           }
           release_slot(si);
           continue;
