@@ -19,7 +19,32 @@
 - **`main` 브랜치:** upstream 릴리스 + 아래 수정. upstream 새 릴리스를 받을 때마다 그 위에 다시 얹으므로 `main`의 이력은 바뀔 수 있다.
 - **upstream과의 관계:** 받아오기만 한다. 이 fork의 수정은 upstream에 PR로 올리지 않는다.
 
-upstream 대비 수정한 것:
+### TP4 switchless 운영 레시피
+
+엔진 `8e4c203`에서 사용한 설정이다. `scripts/local.sh`에 아래 값을 지정하고 노드 주소, 경로, 인증 및 관측 설정은 각 환경에 맞게 관리한다. `ENGINE_EXTRA_ARGS`에 이미 다른 옵션이 있다면 중복 없이 합친다.
+
+```bash
+HF_REVISION=1589ebaad349c28fa53ee02584ff0b48c1728522
+MAX_CTX=1048576
+SLOTS=16
+BIG_SLOTS=16
+SESSION_MARGIN_GIB=4
+PREFILL_ROWS=16384
+ENGINE_EXTRA_ARGS="--engram-cache-mib 2048 --weave-rows 8192"
+ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_TAIL_PAIR=1"
+ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_FAIR=1"
+ENGINE_EXTRA_ARGS+=" --setenv DSGB10_EXACT64_MT2=1"
+ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_DECODE_BUDGET=1"
+ENGINE_EXTRA_ARGS+=" --setenv DSGB10_FORK_ANCHOR=1"
+ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_SWA_COVER=1"
+ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_ENGRAM_YIELD=1"
+ENGINE_EXTRA_ARGS+=" --setenv DSGB10_ENGRAM_DECODE_FIRST=1"
+ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_NEST=1024"
+```
+
+`DRY_RUN=1 ./start-switchless.sh restart`로 인자를 확인한다. 유휴 시 paired 프리필은 최대 32,768행, 디코드 중에는 최대 8,192행을 처리한다. `PREFILL_ROWS`를 바꾸면 재기동 후 기존 KV 캐시를 재사용할 수 없다.
+
+### upstream 대비 수정한 것
 
 | 커밋 | 파일 | 내용 |
 |---|---|---|
