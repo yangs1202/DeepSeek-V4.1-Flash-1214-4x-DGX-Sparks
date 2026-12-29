@@ -234,7 +234,7 @@ Before M9 (shipping on rank 0:8888 in place of the kit), the hardening list:
   reclaimable page cache ([findings](docs/findings.md#environment-gotchas)), and most of the workers'
   cache was the model's own files: `run4.sh` drops it before starting (the service's start script
   must too). The prefill buffers, the spec step graph and the session store's pool (the smallest
-  rank's free memory less 2 GiB, at most `--session-gib`; 12 GiB per rank now) are made at startup,
+  rank's free memory less 4 GiB, at most `--session-gib`; about 10 GiB per rank now) are made at startup,
   and nothing allocates after it. A full store spills sessions, least recently used first, to a
   file on each rank's own disk and reads them back on a revisit (a 180k-token session's first token
   in 0.37 s against 19.3 s cold); it never crashes. Window snapshots thin with their distance from a

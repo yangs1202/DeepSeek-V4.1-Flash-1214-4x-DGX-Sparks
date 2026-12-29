@@ -7,7 +7,10 @@
 //! quoting it, anything else → a reply quoting the user.
 
 use crate::encoding::{render_tool_calls, ASSISTANT_SP, THINK_END, THINK_START, USER_SP};
-use crate::protocol::{read_frame, Done, DoneReason, Frame, HelloEngine, Submit, Tokens, FLAG_KEEP, FLAG_LOGPROBS, VERSION};
+use crate::protocol::{
+    read_frame, Done, DoneReason, Frame, HelloEngine, Submit, Tokens, FLAG_IMAGES_SPARSE, FLAG_KEEP, FLAG_LOGPROBS,
+    HELLO_CAP_SPARSE_IMAGES, VERSION,
+};
 use crate::tokenizer::Tokenizer;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -65,16 +68,17 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
         eos_id: 1,
         max_sessions: 64,
         name: "mock".into(),
+        caps: HELLO_CAP_SPARSE_IMAGES,
     };
     let _ = tx.send(Frame::HelloEngine(hello).encode());
     let cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut greeted = false;
     loop {
-        let (ty, p) = match read_frame(&mut rd).await {
+        let (ty, reserved, p) = match read_frame(&mut rd).await {
             Ok(Some(f)) => f,
             _ => break,
         };
-        let frame = match Frame::decode(ty, &p, |_| 0) {
+        let frame = match Frame::decode_with_reserved(ty, reserved, &p, |_| 0) {
             Ok(f) => f,
             Err(e) => {
                 eprintln!("mock engine: bad frame: {e}");
@@ -149,16 +153,37 @@ async fn generate(s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSender
     // vision: a request with images is taken when its image part is what rank 0 takes (the frame was
     // checked when it was decoded; here, that the spans sit on the prompt's image placeholders). The
     // rows themselves are not used: the mock's answer does not depend on them.
-    if let Err(e) = s.image_spans() {
-        done.error = format!("bad request: {e}");
-        let _ = tx.send(Frame::Done(done).encode());
-        return;
-    }
+    let spans = match s.image_spans() {
+        Ok(sp) => sp,
+        Err(e) => {
+            done.error = format!("bad request: {e}");
+            let _ = tx.send(Frame::Done(done).encode());
+            return;
+        }
+    };
     let cached = {
         let ss = sessions.lock().unwrap();
         let hist = ss.get(&s.session_id).or_else(|| if s.base_session_id != 0 { ss.get(&s.base_session_id) } else { None });
         hist.map_or(0, |h| lcp(h, &s.prompt)).min(s.prompt.len() - 1)
     };
+    if s.flags & FLAG_IMAGES_SPARSE != 0 {
+        if let Some(part) = &s.images {
+            let n = spans.len();
+            let mask_off = 4 + 16 * n;
+            let lo = u64::from_le_bytes(part[mask_off..mask_off + 8].try_into().unwrap());
+            let hi = u64::from_le_bytes(part[mask_off + 8..mask_off + 16].try_into().unwrap());
+            let missing = spans.iter().enumerate().any(|(i, &(start, rows, _))| {
+                let present = if i < 64 { (lo >> i) & 1 != 0 } else { (hi >> (i - 64)) & 1 != 0 };
+                start as usize + rows as usize > cached && !present
+            });
+            if missing {
+                done.reason = DoneReason::NeedImages;
+                done.cached_tokens = cached as u32;
+                let _ = tx.send(Frame::Done(done).encode());
+                return;
+            }
+        }
+    }
     done.cached_tokens = cached as u32;
     let todo = s.prompt.len() - cached;
     if cfg.prefill_tok_per_s > 0.0 {

@@ -34,6 +34,11 @@ struct Session {
     /// Two images of one size spell the same ids, so the ids cannot tell them apart: the hashes are
     /// what makes a shared prefix trustworthy.
     spans: Vec<(u32, u32, u64)>,
+    /// In-memory SHA-256 fingerprints of inline image bytes parallel to `spans` (never persisted
+    /// into DSFT0002; loaded sessions leave this empty and re-populate on their next warm turn).
+    img_fps: Vec<Option<[u8; 32]>>,
+    img_adaptive: bool,
+    img_max_rows: usize,
     prompt_len: usize,
     busy: bool,
     last_used: u64,
@@ -43,6 +48,9 @@ struct Session {
 
 /// Own the new history, then the replaced buffers until the caller releases the lock.
 pub(crate) struct FinishedSession {
+    pub(crate) img_fps: Vec<Option<[u8; 32]>>,
+    pub(crate) img_adaptive: bool,
+    pub(crate) img_max_rows: usize,
     pub(crate) controls: Option<Vec<(usize, usize)>>,
     text: String,
     ids: Vec<u32>,
@@ -69,8 +77,30 @@ impl FinishedSession {
         }
         let (ends, at) = ends_of(&ids, &spans, tok);
         debug_assert_eq!(at, text.len());
-        Self { controls: None, text, ids, ends, spans, prompt_len }
+        Self { img_fps: Vec::new(), img_adaptive: false, img_max_rows: 0, controls: None, text, ids, ends, spans, prompt_len }
     }
+}
+
+impl Session {
+    /// Longest shared prefix between `text` and `self.text` that lands on both an added-token
+    /// boundary in `text` and a token boundary in `self.ends`: `(shared_bytes, cut_bytes, cut_ids)`.
+    fn shared_cut(&self, text: &str, tok: &Tokenizer, mut shared: usize) -> (usize, usize, usize) {
+        while shared > 0 && !text.is_char_boundary(shared) {
+            shared -= 1;
+        }
+        let cut = tok.added_edges(text, shared).find_map(|p| {
+            // All rows of an image end at the same byte. Keep the whole span.
+            let k = self.ends.partition_point(|&x| x <= p);
+            (p > 0 && k > 0 && self.ends[k - 1] == p).then_some((p, k))
+        }).unwrap_or((0, 0));
+        (shared, cut.0, cut.1)
+    }
+}
+
+pub struct ImagePrefixHit {
+    pub rows: Vec<u32>,
+    pub hashes: Vec<u64>,
+    pub adaptive: bool,
 }
 
 pub struct Plan {
@@ -428,7 +458,22 @@ impl SessionTable {
             if at != text.len() || !spells(&ids, &spans, tok, text.as_bytes()) {
                 continue; // another tokenizer's ids
             }
-            got.insert(id, Session { text: text.to_string(), ids, ends, spans, prompt_len, busy: false, last_used, t_used });
+            got.insert(
+                id,
+                Session {
+                    text: text.to_string(),
+                    ids,
+                    ends,
+                    spans,
+                    img_fps: Vec::new(),
+                    img_adaptive: false,
+                    img_max_rows: 0,
+                    prompt_len,
+                    busy: false,
+                    last_used,
+                    t_used,
+                },
+            );
         }
         if r.at != body.len() {
             return Err("a bad body".into());
@@ -446,6 +491,65 @@ impl SessionTable {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    /// Read-only prefix probe before calling the vision encoder: find the longest cached leading
+    /// image prefix whose prompt text cut and inline SHA-256 fingerprints match an existing session,
+    /// under compatible `--adaptive-tokens` settings. Returns `None` if no leading images can be
+    /// safely reused.
+    pub fn probe_image_prefix(
+        &self,
+        text: &str,
+        tok: &Tokenizer,
+        fps: &[Option<[u8; 32]>],
+        max_rows: usize,
+    ) -> Option<ImagePrefixHit> {
+        if fps.is_empty() || fps[0].is_none() {
+            return None;
+        }
+        let mut best: Option<(u64, usize, bool, u64, usize)> = None;
+        for (&id, s) in &self.sessions {
+            if s.spans.is_empty() || s.img_fps.len() != s.spans.len() {
+                continue;
+            }
+            if s.img_adaptive && (fps.len() != s.spans.len() || max_rows != s.img_max_rows) {
+                continue;
+            }
+            let shared = common_prefix(text.as_bytes(), s.text.as_bytes());
+            let (shared, _cut_bytes, cut_ids) = s.shared_cut(text, tok, shared);
+            if shared < MIN_SHARED || cut_ids == 0 {
+                continue;
+            }
+            // Count consecutive leading spans of `s` that end inside `cut_ids` and match `fps`.
+            let prefix_spans = s.spans.iter().take_while(|&&(st, r, _)| (st as usize) + (r as usize) <= cut_ids).count();
+            if prefix_spans == 0 || prefix_spans > fps.len() {
+                continue;
+            }
+            let mut matched_imgs = 0usize;
+            while matched_imgs < prefix_spans {
+                match (fps[matched_imgs], s.img_fps[matched_imgs]) {
+                    (Some(a), Some(b)) if a == b => matched_imgs += 1,
+                    _ => break,
+                }
+            }
+            // Only reuse if EVERY image inside the shared prefix matched; a mismatching earlier
+            // image would disqualify the session in `plan_images` anyway.
+            if matched_imgs != prefix_spans {
+                continue;
+            }
+            let in_place = !s.busy && shared + PROMPT_SLACK >= s.prompt_len;
+            let key = (shared, in_place, s.last_used, id);
+            if best.map_or(true, |(bid, bsh, bip, blu, _)| key > (bsh, bip, blu, bid)) {
+                best = Some((id, shared, in_place, s.last_used, matched_imgs));
+            }
+        }
+        let (sid, _, _, _, k) = best?;
+        let s = &self.sessions[&sid];
+        Some(ImagePrefixHit {
+            rows: s.spans[..k].iter().map(|&(_, r, _)| r).collect(),
+            hashes: s.spans[..k].iter().map(|&(_, _, h)| h).collect(),
+            adaptive: s.img_adaptive,
+        })
     }
 
     /// Choose the session and the token ids for a prompt. The chosen session is busy until
@@ -494,23 +598,14 @@ impl SessionTable {
         let best = top.filter(|&(_, n)| n >= MIN_SHARED);
         let (mut plan, cut) = match best {
             None => (Plan::new(self.new_id()), 0),
-            Some((sid, mut shared)) => {
-                while !text.is_char_boundary(shared) {
-                    shared -= 1;
-                }
+            Some((sid, shared)) => {
                 let s = &self.sessions[&sid];
-                // The last cut point within the shared text that is a token boundary of the session
-                // and an edge of an added token in the new text.
-                let cut = tok.added_edges(text, shared).find_map(|p| {
-                    // The LAST id that ends at p: a span's ids share one end byte, so a cut
-                    // inside a span matches no id and the span stays whole.
-                    let k = s.ends.partition_point(|&x| x <= p);
-                    (p > 0 && k > 0 && s.ends[k - 1] == p).then_some((p, k))
-                }).unwrap_or((0, 0));
+                // The selected prefix already stops before the first mismatched image.
+                let (shared, cut_bytes, cut_ids) = s.shared_cut(text, tok, shared);
                 let reusable = match images {
                     None => true,
                     Some((spans, ids)) => {
-                        cut.1 <= ids.len() && ids[..cut.1] == s.ids[..cut.1] && spans_agree(&s.spans, spans, cut.1)
+                        cut_ids <= ids.len() && ids[..cut_ids] == s.ids[..cut_ids] && spans_agree(&s.spans, spans, cut_ids)
                     }
                 };
                 if !reusable {
@@ -519,9 +614,9 @@ impl SessionTable {
                     (Plan::new(self.new_id()), 0)
                 } else {
                     let in_place = !s.busy && shared + PROMPT_SLACK >= s.prompt_len;
-                    let ids = s.ids[..cut.1].to_vec();
+                    let ids = s.ids[..cut_ids].to_vec();
                     let (session_id, base_session_id) = if in_place { (sid, 0) } else { (self.new_id(), sid) };
-                    (Plan { session_id, base_session_id, reused: cut.1, ids, matched: 0, shared: 0, common: 0 }, cut.0)
+                    (Plan { session_id, base_session_id, reused: cut_ids, ids, matched: 0, shared: 0, common: 0 }, cut_bytes)
                 }
             }
         };
@@ -547,6 +642,9 @@ impl SessionTable {
             ids: Vec::new(),
             ends: Vec::new(),
             spans: Vec::new(),
+            img_fps: Vec::new(),
+            img_adaptive: false,
+            img_max_rows: 0,
             prompt_len: 0,
             busy: false,
             last_used: clock,
@@ -624,6 +722,9 @@ impl SessionTable {
             ids: Vec::new(),
             ends: Vec::new(),
             spans: Vec::new(),
+            img_fps: Vec::new(),
+            img_adaptive: false,
+            img_max_rows: 0,
             prompt_len: 0,
             busy: false,
             last_used: clock,
@@ -666,10 +767,41 @@ impl SessionTable {
         generated: &[u32],
         tok: &Tokenizer,
     ) -> Vec<u64> {
+        self.finish_images_meta(
+            session_id,
+            prompt_text,
+            prompt_ids,
+            spans,
+            &[],
+            false,
+            0,
+            generated,
+            tok,
+        )
+    }
+
+    /// Record a finished image turn together with inline image fingerprints and adaptive flag
+    /// for subsequent sparse prefix skipping.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_images_meta(
+        &mut self,
+        session_id: u64,
+        prompt_text: &str,
+        prompt_ids: &[u32],
+        spans: &[(u32, u32, u64)],
+        img_fps: &[Option<[u8; 32]>],
+        img_adaptive: bool,
+        img_max_rows: usize,
+        generated: &[u32],
+        tok: &Tokenizer,
+    ) -> Vec<u64> {
         if !self.sessions.contains_key(&session_id) {
             return Vec::new();
         }
         let mut finished = FinishedSession::new(prompt_text.to_string(), prompt_ids.to_vec(), spans.to_vec(), generated, tok);
+        finished.img_fps = img_fps.to_vec();
+        finished.img_adaptive = img_adaptive;
+        finished.img_max_rows = img_max_rows;
         self.finish_prepared(session_id, &mut finished)
     }
 
@@ -688,6 +820,12 @@ impl SessionTable {
             self.last_template = None;
         }
         s.prompt_len = finished.prompt_len;
+        std::mem::swap(&mut s.img_fps, &mut finished.img_fps);
+        if s.img_fps.len() != s.spans.len() {
+            s.img_fps.clear();
+        }
+        s.img_adaptive = finished.img_adaptive;
+        s.img_max_rows = finished.img_max_rows;
         s.busy = false;
         self.evict(session_id, 0)
     }
@@ -775,6 +913,7 @@ mod tests {
             held[common] += 1;
             t.sessions.insert(id, Session {
                 text: "x".repeat(100), ids: held, ends: (1..=100).collect(), spans: Vec::new(),
+                img_fps: Vec::new(), img_adaptive: false, img_max_rows: 0,
                 prompt_len: 100, busy, last_used, t_used: 0,
             });
         }
@@ -801,6 +940,9 @@ mod tests {
                     ids: vec![1, 2, 3],
                     ends: vec![1, 2, 3],
                     spans: Vec::new(),
+                    img_fps: Vec::new(),
+                    img_adaptive: false,
+                    img_max_rows: 0,
                     prompt_len: 3,
                     busy: false,
                     last_used: id, // id=1 is the oldest
@@ -811,7 +953,19 @@ mod tests {
         // Forking from the oldest session (id=1) into new session id=4 must evict id=2, never id=1.
         t.sessions.insert(
             4,
-            Session { text: String::new(), ids: Vec::new(), ends: Vec::new(), spans: Vec::new(), prompt_len: 0, busy: true, last_used: 4, t_used: 0 },
+            Session {
+                text: String::new(),
+                ids: Vec::new(),
+                ends: Vec::new(),
+                spans: Vec::new(),
+                img_fps: Vec::new(),
+                img_adaptive: false,
+                img_max_rows: 0,
+                prompt_len: 0,
+                busy: true,
+                last_used: 4,
+                t_used: 0,
+            },
         );
         let released = t.evict(4, 1);
         assert_eq!(released, vec![2], "oldest unprotected victim is evicted, fork base is preserved");
@@ -822,7 +976,19 @@ mod tests {
         *t.fork_pins.entry(1).or_insert(0) += 1;
         t.sessions.insert(
             5,
-            Session { text: String::new(), ids: Vec::new(), ends: Vec::new(), spans: Vec::new(), prompt_len: 0, busy: true, last_used: 5, t_used: 0 },
+            Session {
+                text: String::new(),
+                ids: Vec::new(),
+                ends: Vec::new(),
+                spans: Vec::new(),
+                img_fps: Vec::new(),
+                img_adaptive: false,
+                img_max_rows: 0,
+                prompt_len: 0,
+                busy: true,
+                last_used: 5,
+                t_used: 0,
+            },
         );
         let released2 = t.evict(5, 0);
         assert_eq!(released2, vec![3], "pinned fork parent must not be evicted by concurrent plan");
@@ -838,7 +1004,19 @@ mod tests {
         let held: Vec<u32> = (0..100).collect();
         t.sessions.insert(
             7,
-            Session { text: "x".repeat(100), ids: held.clone(), ends: (1..=100).collect(), spans: Vec::new(), prompt_len: 90, busy: false, last_used: 1, t_used: 0 },
+            Session {
+                text: "x".repeat(100),
+                ids: held.clone(),
+                ends: (1..=100).collect(),
+                spans: Vec::new(),
+                img_fps: Vec::new(),
+                img_adaptive: false,
+                img_max_rows: 0,
+                prompt_len: 90,
+                busy: false,
+                last_used: 1,
+                t_used: 0,
+            },
         );
         let next: Vec<u32> = (0..120).collect();
         // the conversation's next turn continues its session in place; its client leaves before SUBMIT
@@ -1044,6 +1222,55 @@ mod tests {
         assert_eq!(released, vec![base]);
         t.unplan(new.session_id);
         assert_eq!(t.len(), 0);
+    }
+
+    #[test]
+    fn probe_image_prefix_handles_reuse_growth_rewind_mismatch_and_adaptive() {
+        let vocab: HashMap<_, _> = crate::tokenizer::bytes_to_unicode().into_iter().enumerate()
+            .map(|(id, c)| (c.to_string(), id)).collect();
+        let ph = crate::encoding::IMAGE_PLACEHOLDER;
+        let tok = Tokenizer::from_json(&serde_json::json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "added_tokens": [
+                {"id": crate::vision::IMAGE_TOKEN_ID, "content": ph, "special": true, "normalized": false},
+                {"id": 1000, "content": "<｜User｜>", "special": true, "normalized": false},
+                {"id": 1001, "content": "<｜Assistant｜>", "special": true, "normalized": false}
+            ]
+        }).to_string()).unwrap();
+        let mut t = SessionTable::new(4, 1 << 20);
+        let fp0 = crate::vision::sha256(b"img-zero");
+        let fp1 = crate::vision::sha256(b"img-one");
+        let fp2 = crate::vision::sha256(b"img-two");
+        let h0 = u64::from_le_bytes(fp0[..8].try_into().unwrap());
+        let h1 = u64::from_le_bytes(fp1[..8].try_into().unwrap());
+        let p1 = format!("<｜User｜>{}{ph} then {ph}<｜Assistant｜>ok", "x".repeat(MIN_SHARED));
+        let (ids1, spans1) = with_images(&tok, &p1, &[4, 6], &[h0, h1]);
+        let (pl1, _) = t.plan_images(&p1, &tok, &spans1, &ids1);
+        t.finish_images_meta(pl1.session_id, &p1, &ids1, &spans1, &[Some(fp0), Some(fp1)], false, 40_000, &[], &tok);
+
+        // Turn 2: same 2 images -> both skipped
+        let p2 = format!("{p1}<｜User｜>follow up<｜Assistant｜>");
+        let hit2 = t.probe_image_prefix(&p2, &tok, &[Some(fp0), Some(fp1)], 40_000).unwrap();
+        assert_eq!((hit2.rows, hit2.hashes), (vec![4, 6], vec![h0, h1]));
+
+        // Turn 3: +1 new image -> first 2 skipped, only 3rd needs encoding
+        let p3 = format!("{p1}<｜User｜>new {ph}<｜Assistant｜>");
+        let hit3 = t.probe_image_prefix(&p3, &tok, &[Some(fp0), Some(fp1), Some(fp2)], 40_000).unwrap();
+        assert_eq!((hit3.rows, hit3.hashes), (vec![4, 6], vec![h0, h1]));
+
+        // Rewind dropping image 1 -> only image 0 skipped
+        let prewind = format!("<｜User｜>{}{ph}<｜User｜>rewound<｜Assistant｜>", "x".repeat(MIN_SHARED));
+        let hit_rw = t.probe_image_prefix(&prewind, &tok, &[Some(fp0)], 40_000).unwrap();
+        assert_eq!((hit_rw.rows, hit_rw.hashes), (vec![4], vec![h0]));
+
+        // Changed image 0 or HTTP URL (None) -> no skip
+        assert!(t.probe_image_prefix(&p2, &tok, &[Some(fp2), Some(fp1)], 40_000).is_none());
+        assert!(t.probe_image_prefix(&p2, &tok, &[None, Some(fp1)], 40_000).is_none());
+
+        // Adaptive mode: same image count skips, growing count forces re-encode
+        t.finish_images_meta(pl1.session_id, &p1, &ids1, &spans1, &[Some(fp0), Some(fp1)], true, 40_000, &[], &tok);
+        assert!(t.probe_image_prefix(&p2, &tok, &[Some(fp0), Some(fp1)], 40_000).is_some());
+        assert!(t.probe_image_prefix(&p3, &tok, &[Some(fp0), Some(fp1), Some(fp2)], 40_000).is_none());
     }
 
     #[test]

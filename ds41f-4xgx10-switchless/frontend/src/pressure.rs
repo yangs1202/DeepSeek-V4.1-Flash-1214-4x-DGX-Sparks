@@ -155,6 +155,10 @@ struct State {
     total_mib: u64,
     last_sample: Option<Instant>,
     calm_since: Option<Instant>,
+    /// Requests refused at each level since start, indexed by `PressureLevel as usize`.
+    refused: [u64; 5],
+    /// Requests refused since the level last changed, reported when it next changes.
+    refused_since_change: u64,
 }
 
 pub struct PressureMonitor {
@@ -178,32 +182,43 @@ impl PressureMonitor {
                 total_mib: 0,
                 last_sample: None,
                 calm_since: None,
+                refused: [0; 5],
+                refused_since_change: 0,
             }),
         }
     }
 
     /// Sample `/proc/meminfo` (cached for 250 ms) and update the hysteresis state machine.
     pub fn sample(&self) -> PressureSnapshot {
-        let mut s = self.st.lock().unwrap();
+        let (snap, change) = self.sample_locked(&mut self.st.lock().unwrap());
+        log_change(change);
+        snap
+    }
+
+    /// `sample` under a lock the caller holds; a level change comes back as its log line, for the
+    /// caller to write once the lock is released, so no admission waits on stderr.
+    fn sample_locked(&self, s: &mut State) -> (PressureSnapshot, Option<String>) {
         let now = Instant::now();
         if let Some(last) = s.last_sample {
             if now.duration_since(last) < Duration::from_millis(250) {
-                return PressureSnapshot { level: s.level, avail_mib: s.avail_mib, total_mib: s.total_mib };
+                return (PressureSnapshot { level: s.level, avail_mib: s.avail_mib, total_mib: s.total_mib }, None);
             }
         }
         s.last_sample = Some(now);
+        let mut change = None;
         if let Some((avail_mib, total_mib)) = read_meminfo_mib() {
             s.avail_mib = avail_mib;
             s.total_mib = total_mib;
             if self.enabled {
-                self.update_locked(&mut s, avail_mib, now);
+                change = self.update_locked(s, avail_mib, now);
             }
         }
-        PressureSnapshot { level: s.level, avail_mib: s.avail_mib, total_mib: s.total_mib }
+        (PressureSnapshot { level: s.level, avail_mib: s.avail_mib, total_mib: s.total_mib }, change)
     }
 
-    /// Pure state transition helper (also used directly in unit tests).
-    fn update_locked(&self, s: &mut State, avail_mib: u64, now: Instant) {
+    /// Pure state transition helper (also used directly in unit tests). A level change comes back as
+    /// its log line.
+    fn update_locked(&self, s: &mut State, avail_mib: u64, now: Instant) -> Option<String> {
         let raw = if avail_mib < self.cfg.critical_mib {
             PressureLevel::Critical
         } else if avail_mib < self.cfg.drain_mib {
@@ -217,9 +232,8 @@ impl PressureMonitor {
         };
 
         if raw > s.level {
-            s.level = raw;
             s.calm_since = None;
-            return;
+            return Some(Self::change_level(s, raw, avail_mib));
         }
         if raw < s.level {
             let recover_floor = match s.level {
@@ -232,13 +246,41 @@ impl PressureMonitor {
             if avail_mib >= recover_floor {
                 let since = *s.calm_since.get_or_insert(now);
                 if now.duration_since(since) >= self.cfg.recover_hold {
-                    s.level = raw;
                     s.calm_since = None;
+                    return Some(Self::change_level(s, raw, avail_mib));
                 }
             } else {
                 s.calm_since = None;
             }
         }
+        None
+    }
+
+    /// Move to `to`, returning the change's log line with the requests refused at the level being
+    /// left: a refusal is not logged one by one, which would flood the log for as long as a drain lasts.
+    fn change_level(s: &mut State, to: PressureLevel, avail_mib: u64) -> String {
+        let refused = match s.refused_since_change {
+            0 => String::new(),
+            1 => format!("; 1 request refused at {}", s.level.as_str()),
+            n => format!("; {n} requests refused at {}", s.level.as_str()),
+        };
+        let line = format!("memory guard: {} -> {}, {avail_mib} MiB available{refused}", s.level.as_str(), to.as_str());
+        s.level = to;
+        s.refused_since_change = 0;
+        line
+    }
+
+    fn note_refused(s: &mut State, level: PressureLevel) {
+        s.refused[level as usize] += 1;
+        s.refused_since_change += 1;
+    }
+
+    /// The level as the last sample left it and the requests refused at each level since start
+    /// (indexed by `PressureLevel as usize`), without sampling: a reader such as /metrics must not
+    /// drive the state machine admission runs on.
+    pub fn current(&self) -> (PressureLevel, [u64; 5]) {
+        let s = self.st.lock().unwrap();
+        (s.level, s.refused)
     }
 
     /// Admission check run BEFORE expensive video/image expansion.
@@ -246,15 +288,29 @@ impl PressureMonitor {
         if !self.enabled {
             return Ok(());
         }
-        let snap = self.sample();
-        if snap.level >= PressureLevel::Drain || (has_media && snap.level >= PressureLevel::Protect) {
-            return Err((snap.level, snap.avail_mib));
-        }
-        Ok(())
+        // decided and counted under one lock, so a refusal is counted at the level that refused it
+        let (verdict, change) = {
+            let mut s = self.st.lock().unwrap();
+            let (snap, change) = self.sample_locked(&mut s);
+            let refuse = snap.level >= PressureLevel::Drain || (has_media && snap.level >= PressureLevel::Protect);
+            if refuse {
+                Self::note_refused(&mut s, snap.level);
+            }
+            (if refuse { Err((snap.level, snap.avail_mib)) } else { Ok(()) }, change)
+        };
+        log_change(change);
+        verdict
     }
 }
 
-fn read_meminfo_mib() -> Option<(u64, u64)> {
+fn log_change(change: Option<String>) {
+    if let Some(line) = change {
+        eprintln!("{line}");
+    }
+}
+
+/// (MemAvailable, MemTotal) in MiB, read now from /proc/meminfo.
+pub fn read_meminfo_mib() -> Option<(u64, u64)> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let mut avail_kib = None;
     let mut total_kib = None;
@@ -384,5 +440,42 @@ mod tests {
             m.update_locked(&mut s, 5000, t0 + Duration::from_secs(17));
             assert_eq!(s.level, PressureLevel::Normal);
         }
+    }
+
+    #[test]
+    fn refusals_count_per_level_and_reset_at_each_change() {
+        let m = PressureMonitor::with_thresholds(true, PressureThresholds::default());
+        let t0 = Instant::now();
+        let mut s = m.st.lock().unwrap();
+        assert_eq!(m.update_locked(&mut s, 1800, t0).as_deref(), Some("memory guard: normal -> drain, 1800 MiB available"));
+        assert_eq!(s.level, PressureLevel::Drain);
+        // no change, no line
+        assert_eq!(m.update_locked(&mut s, 1700, t0), None);
+        PressureMonitor::note_refused(&mut s, PressureLevel::Drain);
+        PressureMonitor::note_refused(&mut s, PressureLevel::Drain);
+        assert_eq!((s.refused[PressureLevel::Drain as usize], s.refused_since_change), (2, 2));
+        // escalating to Critical reports the two and starts a fresh count; the totals keep them
+        assert_eq!(
+            m.update_locked(&mut s, 1000, t0 + Duration::from_secs(1)).as_deref(),
+            Some("memory guard: drain -> critical, 1000 MiB available; 2 requests refused at drain")
+        );
+        assert_eq!(s.level, PressureLevel::Critical);
+        assert_eq!(s.refused_since_change, 0);
+        PressureMonitor::note_refused(&mut s, PressureLevel::Critical);
+        assert_eq!(s.refused, [0, 0, 0, 2, 1]);
+    }
+    #[test]
+    fn reading_the_current_level_does_not_sample() {
+        let m = PressureMonitor::with_thresholds(true, PressureThresholds::default());
+        {
+            let mut s = m.st.lock().unwrap();
+            m.update_locked(&mut s, 1800, Instant::now());
+            PressureMonitor::note_refused(&mut s, PressureLevel::Drain);
+        }
+        // whatever this box's memory, current() reports the stored state and leaves it unsampled
+        assert_eq!(m.current(), (PressureLevel::Drain, [0, 0, 0, 1, 0]));
+        let s = m.st.lock().unwrap();
+        assert!(s.last_sample.is_none());
+        assert_eq!(s.level, PressureLevel::Drain);
     }
 }

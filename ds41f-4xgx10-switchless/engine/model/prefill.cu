@@ -70,6 +70,25 @@ size_t effective_device_free(size_t dfree, size_t dtotal) {
 
 }  // namespace
 
+void Model::Impl::use_gathered(int g, int n) {
+  if (!graphs.empty()) die("model: the steps' weights cannot move after a step graph is captured");
+  for (int L = 0; L < n; ++L) {
+    LayerW& w = lw[L];
+    const PLayer& G = pf->pl[L];
+    if (g == 2) {
+      w.wqa = G.wqa + (size_t)rank * kQaPart * kDim, w.sqa = G.sqa + (size_t)rank * (kQaPart / 32) * (kDim / 32);
+      w.wkv = G.wkv + (size_t)rank * kKvPart * kDim, w.skv = G.skv + (size_t)rank * (kKvPart / 32) * (kDim / 32);
+      w.wob = G.wob + (size_t)rank * kDim * kOPart, w.sob = G.sob + (size_t)rank * (kDim / 32) * (kOPart / 32);
+    } else {
+      w.wqb = G.wqb + (size_t)rank * kQ * kQLora, w.sqb = G.sqb + (size_t)rank * (kQ / 32) * (kQLora / 32);
+      w.woa = G.woa + (size_t)rank * kOPart * kWoaK, w.soa = G.soa + (size_t)rank * (kOPart / 32) * (kWoaK / 32);
+    }
+  }
+  if (const uint64_t b = file->drop(g))
+    std::printf("rank %d: %.2f GiB of attention weights freed: the steps read the prefill's gathered copy\n", rank,
+                b / 1073741824.0);
+}
+
 // A Prefill's own buffers and streams, for chunks of up to M rows: everything but the gathered weights (pl).
 void Model::Impl::prefill_buffers(Prefill& p, int M) {
   const int Q = q_rows(M), padded = kRanks * Q;
@@ -99,7 +118,8 @@ void Model::Impl::prefill_buffers(Prefill& p, int M) {
   p.ridx = dalloc<int>((size_t)padded * kTopK);
   p.counters = dalloc<int>(Q);
   p.pool = dalloc<int>((size_t)Q * kPoolBlocks);
-  // Wave probes overlap two layers' attention and FFN concurrently, so keep buffers separate.
+  // A chunk's phases follow one another, so their temporaries share one buffer (below). Wave probes overlap two
+  // layers' attention and FFN, and keep theirs apart.
   const bool scratch_reuse = pf_scratch() != 0 && opt.wave_probe == 0;
   const size_t topk_elems = (size_t)padded * kIdxTopk;
   const size_t moe_bytes = dsk::moe_prefill_workspace_bytes(M, kExperts);
@@ -189,15 +209,17 @@ void Model::Impl::prefill_buffers(Prefill& p, int M) {
   p.ced_rows = dalloc<uint8_t>((size_t)kReplay * kCedRow);
   p.ced_gath = dalloc<uint8_t>((size_t)kRanks * kReplay * kCedRow);
   std::fill(p.ced_pos, p.ced_pos + kReplay, -1);
-  const size_t seg = (size_t)M * kEngramCols * kEngramRow;  // one rank may own every cell
+  // One rank may own every cell (a prompt of one token over and over), and then a segment is this large; as a rule
+  // it is a quarter. prefill_engram() backs what a chunk's lookups need.
+  const size_t seg = (size_t)M * kEngramCols * kEngramRow;
   for (int set = 0; set < 2; ++set)
     for (int e = 0; e < 2; ++e) {
-      p.e_send[set][e] = halloc<uint8_t>(seg);
+      p.e_send[set][e] = p.e_send_mem[set][e].reserve(seg, true);
       p.e_off[set][e] = halloc<uint32_t>((size_t)M * kEngramCols);
     }
   p.e_done = halloc<uint64_t>(4);
   p.e_wait = halloc<uint64_t>(4);
-  p.e_gath = dalloc<uint8_t>(kRanks * seg);
+  p.e_gath = p.e_gath_mem.reserve(kRanks * seg, false);
   p.e_usrc = dalloc<int>((size_t)Q);
   p.e_umap = dalloc<int>((size_t)Q);
   p.e_usrc_h = halloc<int>((size_t)4 * Q);
@@ -267,6 +289,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   }
   sync();
   CUDA_CHECK(cudaFree(tmp));
+  if (ring) use_gathered(2, kLayers);
   CUDA_CHECK(cudaMemGetInfo(&free1, &total));
   const size_t eff_free1 = effective_device_free(free1, total);
   const double delta_gib = free0 >= free1 ? (double)(free0 - free1) / 1073741824.0 : 0.0;
@@ -291,6 +314,9 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     sync();
     uint64_t min_free = f_all[0][0];
     for (int r = 1; r < kRanks; ++r) min_free = std::min(min_free, f_all[r][0]);
+    // less what is promised and not taken yet: the live KV's memory, which comes with the sessions
+    const uint64_t kv_owed = live ? live->full_bytes() - std::min(live->full_bytes(), live->bytes()) : 0;
+    min_free -= std::min(min_free, kv_owed);
     if (min_free >= (uint64_t)(10.0 * 1073741824.0)) {
       const size_t wqb_b = (size_t)kQ * kQLora, sqb_b = (size_t)(kQ / 32) * (kQLora / 32);
       const size_t woa_b = (size_t)kOPart * kWoaK, soa_b = (size_t)(kOPart / 32) * (kWoaK / 32);
@@ -314,6 +340,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
         comm::allgather_multi(ch, gt, 5, st);
       }
       sync();
+      if (ring) use_gathered(3, 20);
       p.toa = true;
       p.swa_boundary = true;
       for (const auto& vote : f_all) p.swa_boundary &= vote[1] == 1;
@@ -504,6 +531,8 @@ void Model::Impl::prefill_engram(int a, int M, int set) {
     cm.build(store->split(), e, p.ids[set].data(), M);
     cm.offsets(p.e_off[set][e]);
     p.e_seg[set][e] = cm.seg_bytes();
+    p.e_send_mem[set][e].ensure(p.e_seg[set][e]);
+    p.e_gath_mem.ensure(kRanks * p.e_seg[set][e]);
     engram::Request rq;
     rq.layer = e;
     rq.ids = p.ids[set].data();
@@ -535,6 +564,8 @@ void Model::Impl::prefill_engram_pair(int u0, int M0, int u1, int M1, int set) {
     cm.build(store->split(), e, p.ids[set].data(), M);
     cm.offsets(p.e_off[set][e]);
     p.e_seg[set][e] = cm.seg_bytes();
+    p.e_send_mem[set][e].ensure(p.e_seg[set][e]);
+    p.e_gath_mem.ensure(kRanks * p.e_seg[set][e]);
     engram::Request rq;
     rq.layer = e;
     rq.ids = p.ids[set].data();
@@ -2045,6 +2076,7 @@ uint64_t Model::Impl::prefill_paired(int a, int M, const Sampling* sp, int handl
   if ((int)hist.size() < a + M) die("model: paired prefill [%d, %d) with %zu tokens", a, a + M, hist.size());
   if (sp && a + M < kReplay) die("model: paired CED prefill ending at %d", a + M);
   drain();
+  kv_ensure(cur_slot, a1 + kRanks * Q1);  // the all-gathers write whole parts per rank
   dsk::prefill_tune_poll();
   if (p.sl_active) die("model: paired prefill while slice active");
 
@@ -2261,6 +2293,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   const bool last_slice = (l1 == L_max);
   if (!last_slice && sp) die("model: prefill intermediate slice [%d, %d) cannot sample", l0, l1);
   drain();  // the decode buffers and the Engram sets are free; earlier steps' state is in place
+  kv_ensure(cur_slot, a + kRanks * q_rows(M));  // the all-gathers write whole parts per rank
   dsk::prefill_tune_poll();  // DSGB10_PF_TUNE=@FILE
   int set = -1;
   std::vector<std::pair<int, uint8_t*>> snaps;
@@ -2435,6 +2468,7 @@ void Model::Impl::prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int 
   const bool last_slice = (l1 == kLayers);
   if (!last_slice && (sp0 || sp1)) die("model: prefill_pair intermediate slice cannot sample");
   drain();
+  kv_ensure(s0, M0), kv_ensure(s1, M1);
   dsk::prefill_tune_poll();
   int set = -1;
   if (first_slice) {

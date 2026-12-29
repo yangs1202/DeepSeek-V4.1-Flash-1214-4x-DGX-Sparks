@@ -43,16 +43,20 @@ read batch. Startup ([main.cpp](../engine/server/main.cpp)), in order:
 3. The weights (`dsw::WeightFile::load`, O_DIRECT; a file cut for another rank is refused): 70.49 GiB per rank, skipping `mtp.*` (the DSpark
    blocks, not used yet). Rank 0 reads at 2.0 GB/s (37 s), rank 1 at 5.0 GB/s, ranks 2 and 3 at 9.4–9.6.
    `Model::bind` then re-lays anything the file holds untiled, all-gathers the router gate (every
-   rank keeps all 384 rows) and the mHC projections, and multiplies Engram's q and k weights.
+   rank keeps all 384 rows) and the mHC projections, and multiplies Engram's q and k weights. Weights that
+   startup replaces are loaded in groups of their own (`Model::weight_group`) and freed once their
+   replacement is made: the experts' scales (coded), the router's and mHC's slices (gathered), the raw head
+   (coded), and this rank's slices of the attention weights that the prefill gathers whole (step 5).
 4. The Engram store ([engram.md](engram.md)): the hash map, this rank's shards of both tables on its
    SSD, an io_uring thread pinned to CPU 9, a row cache of `--engram-cache-mib` (default 4096).
 5. The prefill's buffers and gathered weights (serve, `--big`); rank 0 prints every rank's free
    device memory after them.
 6. Serve only: the spec step's graph, one for every context ([Drafts](#drafts-dspark)), then the
-   session store's pool ([Serving](#serving)). Each rank offers its free device memory less
-   `--session-margin-gib` (default 2) and its MemAvailable less the margin and the Engram row cache
-   still to grow; one all-gather, and every rank reserves the smallest offer, at most `--session-gib`
-   (default 12). Rank 0 logs the size and every rank's offer. Then the store's disk tier: each rank
+   pool that the live KV and the session store share ([Serving](#serving)). Each rank offers its free device
+   memory less `--session-margin-gib` (default 4) and its MemAvailable less the margin and the Engram row cache
+   still to grow; one all-gather, and every rank reserves the smallest offer, at most what the live KV takes
+   with every slot full and 2 GiB of store beside it, or `--session-gib` (default 12) when that is more.
+   Rank 0 logs the size and every rank's offer. Then the store's disk tier: each rank
    offers its spill directory's free space less 32 GiB, at most `--disk-gib` (default 32), and every
    rank makes a file of the smallest offer.
 7. A barrier, then the main thread pins itself to CPU 15, and each rank logs its free device memory,
@@ -95,7 +99,7 @@ GB10's 128 GB of LPDDR5X is shared by CPU and GPU (121 GiB visible). With `--max
 | what | size | notes |
 |---|---|---|
 | weights | 70.49 GiB | the rank's file minus `mtp.*` ([layout.md](layout.md)) |
-| router gate, all 384 experts | 157 MB | 40 × 384 × 5120 bf16; the rank's own 96 rows stay in the arena |
+| router gate, all 384 experts | 157 MB | 40 × 384 × 5120 bf16; the rank's own 96 rows are freed after the gather |
 | mHC projections, whole | 157 MB | 40 × 2 × [24][20480] fp32, all-gathered at bind |
 | compressed KV + index keys | 58 MB | layers 2, 8, 14 (ratio 2) and 20 (ratio 1); 356 B per entry: 256 KV, 32 scales, 64 key, 4 key scale; replicated |
 | window rings | 5.4 MB | 40 layers × 256 slots × (512 + 16) B, FP8 |
@@ -106,7 +110,7 @@ GB10's 128 GB of LPDDR5X is shared by CPU and GPU (121 GiB visible). With `--max
 | ring region | 98 MiB | pinned host memory, 24 × `--ring-cap` (default 4 MiB) plus flags, rounded to 2 MiB. The 16 MiB launcher cap uses 386 MiB |
 | DSpark blocks `mtp.*` | 2.0 GB | with drafts (serve's default; [Drafts](#drafts-dspark)); plus 16 MB for their mHC projections and router rows whole, and 165 MB for the FP8 copy of the head (serve's default) |
 | spec step graph | 0.24 GiB | one for every context (index_dense reads the scan's length from the positions), captured at startup: its conditional bodies (8 row counts) live in device memory. It was one per 4096-position context bucket, ~210 MiB each: 3.33 GiB at 65536, about 13 GiB at 262144 |
-| session store | 12 GiB | serve: one pool reserved at startup, the same size on every rank (`--session-gib`, [Serving](#serving)) |
+| live KV and session store | 12 GiB, or 15.9 with 16 slots of 1M | serve: one pool reserved at startup, the same size on every rank. A slot's KV takes 2 MiB pages of it as its session grows (`LiveKv`); stored sessions have the rest, at most `--session-gib` ([Serving](#serving)) |
 | the store's disk tier | 528 MiB | serve: pinned host memory, 512 MiB of staging for spills in flight and two 8 MiB read buffers |
 
 Each process holds 71.1 GiB of GPU memory once its graphs exist (`nvidia-smi`: 72,830 MiB). Context
@@ -121,6 +125,43 @@ in 256 MiB chunks and a fallback that touches each page, so the resident size is
 first request. The startup session store sizing then does not subtract the cache a second time,
 since it is already resident and already missing from MemAvailable, and the log line prints that.
 Operators who want a hard floor of free memory should combine it with `--session-margin-gib`.
+
+### Memory on every box
+
+Once the store and the Engram cache are full, a box has about `--session-margin-gib` of MemAvailable
+left, by the arithmetic above. With the margin of 2 GiB that `VISION=0` had, a long run took four boxes down
+to 2.0–2.6 GiB, the least on a worker. That is at or near the level where dsfront refuses every request
+(2,048 MiB), but dsfront reads rank 0's box alone, so nothing said so of the workers. The default is now
+4 GiB for both settings of `VISION`.
+
+Measured on 2026-12-25 on four Sparks, the 1214 weights, 16 slots of 1M, the service's arguments, against
+v1.9.1 on the same boxes (MemAvailable of rank 0; the workers are within 0.6 GiB):
+
+| | v1.9.1 | now |
+|---|---|---|
+| after startup | 6.0 GiB, a store of 10.6 | 22.1 GiB, a store of 12 |
+| least, under 16 sessions and one of 200k | 5.9 | 21.8 |
+| with the vision encoder loaded | 6.2, a store of 6.6 (at a margin of 2; by its own 4 for vision, about 8.2 and 4.6) | 18.8, a store of 12 |
+| least, in requests of 50 full-size images | not run | 13.3 |
+
+The tokens and log-probabilities of 139 requests (cold, continued, sampled, 4 and 16 together, spilled and
+read back) are the same in both, and so are the speeds: 262.7–264.8 and 263.4–265.6 tok/s for 16 sessions, a
+median of 202.0 and 201.2 ms to the first token of a 400-token turn, 200k positions prefilled in 15.10 and
+15.15 s. Prompts of 40k sent 16 at once are left out: v1.9.1 does not repeat its own answers there (2 of 16
+the same in two runs), since the chunks a long prompt is read in depend on what else is running, and `wo_a`'s
+activations are MXFP8 in chunks of 1,024 rows or more and bf16 below that (`DSGB10_PF_WOA_FP8`).
+
+`DSGB10_PF_SCRATCH` is on by default: a prefill chunk's temporaries share one buffer (~1.4 GiB less a rank).
+0 keeps them apart.
+
+The front-end returns freed image data to the system (`return_large_blocks` in `frontend/src/main.rs`): glibc
+kept about 490 MiB more after each request of 50 images, 1.6 GiB after four. Now dsfront holds 80–135 MiB
+after four of them.
+
+Every rank also watches its own box, once a second, in the watchdog's thread (`server/memwatch.h`,
+`tests/memwatch_test.cpp`). It logs a `WARN` below 3 GiB and a line once it is back over 3.5. Two samples
+in a row under `--mem-floor-mib` (default 1024; 0: never) end the rank with status 3, the ring goes down
+as for any lost rank, and the service starts it again.
 
 ## The step
 
@@ -519,8 +560,14 @@ window snapshots (each layer's ring slots of positions [s − 128, s), with the 
 (below), and an end snapshot (every layer's whole ring and the carries, with the drafter's windows:
 6.1 MB). A 57k-token session holds ~110 MiB (~210 MiB with every snapshot).
 
-**The store's memory** is one pool reserved at startup (step 6 of [Process model](#process-model):
-the smallest rank's free memory less a margin, at most `--session-gib`, default 12 GiB), so a page
+**The live KV's memory.** Each slot has the addresses of its whole context, and memory only for the
+positions its session has reached, in 2 MiB pages of one pool (`LiveKv`, `vmm.cpp`). A step first makes
+sure of the pages it will write; they are mapped while earlier steps run. A slot that goes idle gives back
+what lies past 8,192 positions. Every slot can still reach the full context at once: the pool is never
+smaller than that, and stored sessions make room for a slot that grows.
+
+**The store's memory** is the rest of that pool, reserved at startup (step 6 of [Process model](#process-model)),
+at most `--session-gib` (default 12 GiB), so a page
 cache that grows during serving cannot fail a session's allocation. Blocks are 64 KiB multiples,
 handed out best fit with coalescing, and every rank runs the same operations in the same order, so
 the ranks hold the same blocks. Between requests the server keeps at most the pool less room for one
@@ -950,6 +997,11 @@ What it does:
     lasted 10 minutes resets the delay. The front-end restarts alone, after 2, 5, 10, 30, then every 60 s.
   - More than 5 failures within an hour (`MAX_FAILS`, `FAIL_WINDOW`): the supervisor stops
     everything, frees the ring and stays `failed`.
+  - A box that stops answering over ssh once the engine has served (it lost power or its network) is not
+    counted: the state is `restarting`, "waiting for rank 2 (<box>)", the box is asked for every 15 s
+    (`AWAY_S`), and the engine starts once every box answers, however long that takes. Before the first
+    engine has served, an unreachable box counts as any other failure
+    (`engine/server/tests/peer_loss_test.sh`).
 - **Network and secrets.**
   - The script refuses `0.0.0.0`, and dsfront refuses
     an unspecified address too: `0.0.0.0`, `::` and `::ffff:0.0.0.0`, in any of its `--listen` options. It binds
@@ -5248,9 +5300,9 @@ slower. The bundle passed and was merged as master 2812072
 **Where it runs.**
 - `dsk::bf16x_encode` and `bf16x_check`; `gemv_bf16x` and `gemv_bf16x_norm` (tensor cores, mt 1 or 2).
 - `Model::code_head` runs after `bind` and `bind_spec`, so DSpark's FP8 head copy is made from the raw
-  head first. It codes the head on the GPU, checks every tile against the raw head, and copies the
-  code over the raw head in its arena slot. That takes 0.03 s, with 256 MB more for that moment. The
-  arena is one allocation, so the slot's last 75 MB stay allocated.
+  head first. It codes the head on the GPU, checks every tile against the raw head, and frees the raw head,
+  which loads as a weight group of its own (`Model::weight_group`). That takes 0.03 s, with 256 MB more
+  for that moment.
 - The readers:
   - the head GEMV of decode and verify (model.cu);
   - the prefill's last token (prefill.cu);
@@ -5303,8 +5355,8 @@ slower. The bundle passed and was merged as master 2812072
   and k = 1, was 35.60, 38.13, 38.58 and 38.68 GiB on ranks 0–3 with the coded head, and 36.13,
   38.16, 38.57 and 38.66 with `--head-raw`. Ranks 1–3 are within 0.03 GiB. Rank 0's figure moves by
   ±0.4 GiB between runs of one binary (rank 0 serves and builds), and it read 36.31 in the coded tf
-  run. Coding the head freed nothing, since the slot keeps its 331 MB. Freeing the 75 MB would need
-  the head in an allocation of its own.
+  run. Coding the head freed nothing then, since the slot in the weights' arena kept its 331 MB. The head
+  has an allocation of its own since 2026-12-25, so the 75 MB are free.
 - **Time in the engine.** The end-to-end figure is the bundle A/B's. The first job's single runs:
   - 1k at k = 1: 17.603 ms per token with the coded head, 17.909 with `--head-raw` (−0.31 ms);
   - 16k through CED: 17.574, against 17.977 in the morning's job.
@@ -5382,7 +5434,10 @@ the groups that leave the pair read raw. With [the head's exponent](#the-heads-e
     and 72 words.
 - **The decode.** `((w >> g) & 0x01010101) + b · 0x01010101` gives word g of the group, in 3
   instructions.
-- **The raw groups.** A flagged group is read from the raw scales, which stay.
+- **The raw groups.** The flagged groups alone are kept raw, 32 bytes each, in tile and step order
+  (`ScaleCode::raw`), and the scales go once `code_scales` has rebuilt every one of them from the code and
+  compared. A tile's first index into them is in its block: the spare word of a w1 or w3 block, the flag
+  word's bits from P up in a w2 block. Step p's group is that index plus the flags set below p.
 
 **The kernels.** In every variant the same scale bytes go into the same MMAs in the same order. A kernel
 takes the code when `MoeWeights` carries it (`c1`, `c3` and `c2`). dspark's experts carry none.
@@ -5400,7 +5455,6 @@ takes the code when `MoeWeights` carries it (`c1`, `c3` and `c2`). dspark's expe
 - **Prefill:** `k_moe_up_p` and `k_moe_down_p` select each step's code word or raw group, with the raw
   path's L2 hints.
   - The tiles' flags are read beside the token ids (up) or the h rows (down), so their latency hides.
-  - `k_moe_down_g`, a tuning that is off by default, reads the raw scales.
 - **Spills found and fixed.**
   - `k_moe_down` <16, 4> at first held a unit's nine words a buffer. It spilled 64 B right after its
     loads and stalled on them. The shuffles above hold two.
@@ -5582,28 +5636,11 @@ in all four same-job pairs.
   under the bundle.
 - Rank 0's difference ran from +1.27 to −3.24 GiB with rank 0's other use, so it says nothing here.
 
-**Option, not built: an exceptions table** (~4.2 GB a rank back).
-- **The change.** The raw scales would stay only for the raw groups.
-  - The raw scales take 4.25 GB a rank in the 40 layers, but only 1.9 % of their groups are read raw.
-  - A table of just those groups takes ~80 MB.
-  - A block's offset into the table fits in its padding words: w1 and w3 blocks have one spare word of
-    84, and w2 blocks two of 12. So the offsets cost nothing.
-- **The saving.** About 4.2 GB a rank, since the raw scales' 4.25 GB would give way to the table's
-  ~0.08 GB. Net of the codes' 579.4 MiB (0.61 GB), that is ~3.6 GB below the engine before the codes.
-  - That is room for more sessions' caches.
-  - Or for prefill chunks of 16,384 rows, which take 2.6 % less time a token than two chunks of 8,192
-    and need 3.2 GiB a rank ([What remains for prefill](#what-remains-for-prefill)).
-- **What it needs:**
-  - **Every reader on the codes.** The decode and prefill MoE kernels read them already. `k_moe_down_g`
-    would need the code or would have to go. The test and bench paths that compare against raw scales
-    would keep their own raw copies.
-  - **The raw groups addressed by rank.** A raw group would be found at its block's offset plus its rank
-    among the block's raw steps, a popc of the flags. Down already computes that rank. Up would add a
-    popc for each raw step.
-  - **A loader or format change.** The weights sit in one arena laid out like the rank file, which
-    cannot give back part of a slot (the head's 75 MB stay allocated for that reason). Freeing the
-    scales needs a compacted arena, in which the loader stages the scales, codes them and leaves their
-    slots out. Or it needs rank files that carry the code and the table in place of the raw scales.
+**The scales freed (2026-12-25).** The scales take 4.25 GB a rank in the 40 layers, and 1.9 % of their groups are
+read raw (3.0 % with the 1214 weights). Those groups are a table of their own now (**The raw groups**, above),
+123 MiB with the 1214 weights, and the scales are freed at bind: 4.2 GB a rank, 3.5 net of the codes. They load as a weight group (`Model::weight_group`), so the
+rank files stay as they are. `DSGB10_WIDE_EXACT_GQ` bit 16, which reads raw scales, is refused at startup.
+dspark's experts keep theirs. The tests compare the coded kernels with a raw copy of their own.
 
 ### The prefill MoE at small chunks (2026-10-12)
 

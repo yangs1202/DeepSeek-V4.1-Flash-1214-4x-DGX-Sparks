@@ -5,3 +5,4 @@ target_link_options(dsgb10_rank PRIVATE "LINKER:--export-dynamic-symbol=sched_yi
 add_executable(weave_model tests/weave_model.cpp)  # the interleave's decisions (weave.h), model checked
 add_executable(copy_index_test tests/copy_index_test.cpp)
 add_executable(fork_anchor_test tests/fork_anchor_test.cpp)
+add_executable(memwatch_test tests/memwatch_test.cpp)  # the memory watch's decisions (memwatch.h)

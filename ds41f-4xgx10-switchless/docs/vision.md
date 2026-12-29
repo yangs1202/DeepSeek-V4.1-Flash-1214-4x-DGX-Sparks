@@ -100,7 +100,7 @@ than rank 0's), which frees its GPU memory, cache and RSS on rank 0:
 # scripts/local.sh
 VISION_HOST=$WORKER3                 # any SSH target the start script can reach
 VISION_BIND=10.0.0.4                 # a private address of that box on the fabric link
-VISION_REMOTE_PYTHON=/home/me/venv/bin/python3   # torch (CUDA), Pillow, safetensors, PyAV on that box
+VISION_REMOTE_PYTHON=/home/me/venv/bin/python3   # torch (CUDA), NumPy, Pillow, safetensors, PyAV on that box
 ```
 
 `./start.sh` then checks the address belongs to that box and the Python has what the encoder needs,
@@ -178,7 +178,7 @@ The encoder's request limits have CPU tests that need only torch (no model, no G
 
 ```
 docker run -d --name dsgx10-vision --restart unless-stopped --gpus all --net=host --memory=6g -e VISION_PRELOAD=1 \
-  -v $MODEL:/model:ro -v $PWD/tools/vision:/app:ro --entrypoint python3 <image with torch + PIL + safetensors> \
+  -v $MODEL:/model:ro -v $PWD/tools/vision:/app:ro --entrypoint python3 <image with torch + numpy + PIL + safetensors> \
   /app/vision_encoder.py --host 127.0.0.1 --port 18950 --max-images 100
 dsfront serve ... --vision-addr 127.0.0.1:18950
 ```

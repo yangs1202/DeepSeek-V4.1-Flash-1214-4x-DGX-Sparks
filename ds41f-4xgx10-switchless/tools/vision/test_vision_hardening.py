@@ -219,6 +219,45 @@ class VisionHardeningTests(unittest.TestCase):
         hdr = json.loads(raw[4:4 + n])
         self.assertEqual(hdr, {"ok": True})
 
+    def test_cuda_oom_tagged_as_encoder_error(self):
+        mod, tmp, _ = load_mod()
+        self.addCleanup(tmp.cleanup)
+        c1, c2 = socket.socketpair()
+        self.addCleanup(c1.close)
+        self.addCleanup(c2.close)
+        payload = json.dumps({"images": [{"data": "AAAA"}]}).encode()
+        c1.sendall(struct.pack("<I", len(payload)) + payload)
+        c1.shutdown(socket.SHUT_WR)
+        oom = RuntimeError("CUDA error: out of memory\nSearch for `cudaErrorMemoryAllocation'")
+        with patch.object(mod, "handle", side_effect=oom):
+            h = mod.H.__new__(mod.H)
+            h.request = c2
+            h.handle()
+        raw = c1.recv(4096)
+        (n,) = struct.unpack("<I", raw[:4])
+        hdr = json.loads(raw[4:4 + n])
+        self.assertEqual(hdr["ok"], False)
+        self.assertEqual(hdr.get("code"), "encoder_error")
+        self.assertIn("CUDA error: out of memory", hdr["error"])
+
+    def test_non_cuda_error_keeps_default_client_classification(self):
+        mod, tmp, _ = load_mod()
+        self.addCleanup(tmp.cleanup)
+        c1, c2 = socket.socketpair()
+        self.addCleanup(c1.close)
+        self.addCleanup(c2.close)
+        payload = json.dumps({"images": [{"data": "AAAA"}]}).encode()
+        c1.sendall(struct.pack("<I", len(payload)) + payload)
+        c1.shutdown(socket.SHUT_WR)
+        with patch.object(mod, "handle", side_effect=OSError("cannot identify image file")):
+            h = mod.H.__new__(mod.H)
+            h.request = c2
+            h.handle()
+        raw = c1.recv(4096)
+        (n,) = struct.unpack("<I", raw[:4])
+        hdr = json.loads(raw[4:4 + n])
+        self.assertEqual(hdr, {"ok": False, "error": "cannot identify image file"})
+
 
 if __name__ == "__main__":
     unittest.main()

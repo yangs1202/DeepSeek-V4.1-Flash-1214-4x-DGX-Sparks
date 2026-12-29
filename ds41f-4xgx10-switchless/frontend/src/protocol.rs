@@ -32,6 +32,12 @@ pub const FLAG_IMAGES: u32 = 8;
 pub const FLAG_PREDICTION: u32 = 16;
 /// Accept an optional SchedulerStats trailer in DONE.
 pub const FLAG_SCHEDULER_STATS: u32 = 32;
+/// vision (sparse prefix skip): with FLAG_IMAGES, a 128-bit presence mask (`u64 lo, u64 hi`) follows
+/// the span table and BF16 rows are sent only for spans whose bit is 1.
+pub const FLAG_IMAGES_SPARSE: u32 = 64;
+
+/// Capability bits carried in FrameHeader::reserved on T_HELLO_ENGINE (0 on older engines).
+pub const HELLO_CAP_SPARSE_IMAGES: u16 = 1;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
@@ -43,6 +49,7 @@ pub enum DoneReason {
     Cancelled = 2,
     Context = 3,
     Error = 4,
+    NeedImages = 5,
 }
 
 impl DoneReason {
@@ -52,6 +59,7 @@ impl DoneReason {
             1 => DoneReason::Length,
             2 => DoneReason::Cancelled,
             3 => DoneReason::Context,
+            5 => DoneReason::NeedImages,
             _ => DoneReason::Error,
         }
     }
@@ -110,6 +118,8 @@ pub struct HelloEngine {
     pub eos_id: u32,
     pub max_sessions: u32,
     pub name: String,
+    /// Capability bits from FrameHeader::reserved (0 on older engines).
+    pub caps: u16,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -161,10 +171,13 @@ struct W(Vec<u8>);
 
 impl W {
     fn new(ty: u16) -> W {
+        Self::new_with_reserved(ty, 0)
+    }
+    fn new_with_reserved(ty: u16, reserved: u16) -> W {
         let mut v = Vec::with_capacity(64);
         v.extend_from_slice(&0u32.to_le_bytes());
         v.extend_from_slice(&ty.to_le_bytes());
-        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&reserved.to_le_bytes());
         W(v)
     }
     fn u32(&mut self, x: u32) -> &mut Self {
@@ -230,7 +243,7 @@ impl Frame {
                 w.finish()
             }
             Frame::HelloEngine(h) => {
-                let mut w = W::new(T_HELLO_ENGINE);
+                let mut w = W::new_with_reserved(T_HELLO_ENGINE, h.caps);
                 w.u32(h.version).u32(h.max_context).u32(h.vocab_size).u32(h.eos_id).u32(h.max_sessions);
                 w.u32(h.name.len() as u32);
                 w.0.extend_from_slice(h.name.as_bytes());
@@ -266,9 +279,14 @@ impl Frame {
         }
     }
 
-    /// Decode one frame's payload. `n_top` is the request's n_top_logprobs, needed to size the
-    /// top-logprob array of a TOKENS frame (pass 0 if it is not known; such arrays are then rejected).
+    /// Decode one frame's payload (reserved defaults to 0).
     pub fn decode(ty: u16, p: &[u8], n_top: impl Fn(u64) -> u32) -> Result<Frame, String> {
+        Self::decode_with_reserved(ty, 0, p, n_top)
+    }
+
+    /// Decode one frame's payload along with the FrameHeader::reserved field. `n_top` is the
+    /// request's n_top_logprobs, needed to size the top-logprob array of a TOKENS frame.
+    pub fn decode_with_reserved(ty: u16, reserved: u16, p: &[u8], n_top: impl Fn(u64) -> u32) -> Result<Frame, String> {
         let mut r = R { p, i: 0 };
         let f = match ty {
             T_HELLO => {
@@ -295,14 +313,14 @@ impl Frame {
                 let prompt = r.u32s(n_prompt)?;
                 let prediction = if flags & FLAG_PREDICTION != 0 { r.u32s(n_pred)? } else { Vec::new() };
                 // vision: the image part, taken only when it is laid out as rank 0 requires it
-                // (engine/server/serve.cpp): u32 n, n spans, then exactly the spans' rows
+                // (engine/server/serve.cpp): u32 n, n spans, [u64 present_lo, u64 present_hi], then present spans' rows
                 let images = if flags & FLAG_IMAGES != 0 {
                     let part = &r.p[r.i..];
                     let n = r.u32()? as usize;
                     if !(1..=crate::vision::MAX_IMAGES).contains(&n) {
                         return Err(format!("SUBMIT with {n} images"));
                     }
-                    let mut rows = 0usize;
+                    let mut span_rows = Vec::with_capacity(n);
                     for _ in 0..n {
                         r.u32()?; // start
                         let span = r.u32()? as usize;
@@ -310,11 +328,32 @@ impl Frame {
                         if !(3..=crate::vision::MAX_IMAGE_ROWS).contains(&span) {
                             return Err(format!("SUBMIT with an image span of {span} rows"));
                         }
-                        rows += span;
+                        span_rows.push(span);
                     }
+                    let valid_lo = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+                    let valid_hi = if n > 64 { (1u64 << (n - 64)) - 1 } else { 0 };
+                    let (present_lo, present_hi) = if flags & FLAG_IMAGES_SPARSE != 0 {
+                        let lo = r.u64()?;
+                        let hi = r.u64()?;
+                        if (lo & !valid_lo) != 0 || (hi & !valid_hi) != 0 {
+                            return Err("SUBMIT: sparse image mask has bits past n_images".to_string());
+                        }
+                        (lo, hi)
+                    } else {
+                        (valid_lo, valid_hi)
+                    };
+                    let rows: usize = span_rows
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| if i < 64 { (present_lo >> i) & 1 != 0 } else { (present_hi >> (i - 64)) & 1 != 0 })
+                        .map(|(_, &span)| span)
+                        .sum();
                     r.bytes(rows * crate::vision::IMAGE_DIM * 2).map_err(|_| "SUBMIT: the image rows do not match the spans".to_string())?;
                     Some(part[..part.len() - (r.p.len() - r.i)].to_vec())
                 } else {
+                    if flags & FLAG_IMAGES_SPARSE != 0 {
+                        return Err("SUBMIT: FLAG_IMAGES_SPARSE without FLAG_IMAGES".to_string());
+                    }
                     None
                 };
                 Frame::Submit(Submit {
@@ -345,7 +384,7 @@ impl Frame {
                 let max_sessions = r.u32()?;
                 let n = r.u32()? as usize;
                 let name = String::from_utf8_lossy(r.bytes(n)?).into_owned();
-                Frame::HelloEngine(HelloEngine { version, max_context, vocab_size, eos_id, max_sessions, name })
+                Frame::HelloEngine(HelloEngine { version, max_context, vocab_size, eos_id, max_sessions, name, caps: reserved })
             }
             T_TOKENS => {
                 let req_id = r.u64()?;
@@ -423,8 +462,8 @@ impl<'a> R<'a> {
     }
 }
 
-/// Read one frame: (type, payload). Ok(None) on a clean end of stream between frames.
-pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<Option<(u16, Vec<u8>)>> {
+/// Read one frame: (type, reserved, payload). Ok(None) on a clean end of stream between frames.
+pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<Option<(u16, u16, Vec<u8>)>> {
     let mut h = [0u8; 8];
     match rd.read_exact(&mut h).await {
         Ok(_) => {}
@@ -433,12 +472,13 @@ pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<O
     }
     let size = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
     let ty = u16::from_le_bytes(h[4..6].try_into().unwrap());
+    let reserved = u16::from_le_bytes(h[6..8].try_into().unwrap());
     if size > MAX_FRAME {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("frame of {size} bytes")));
     }
     let mut p = vec![0u8; size];
     rd.read_exact(&mut p).await?;
-    Ok(Some((ty, p)))
+    Ok(Some((ty, reserved, p)))
 }
 
 #[cfg(test)]
@@ -615,5 +655,79 @@ mod tests {
         assert!(Frame::decode(T_DONE, &b[8..], |_| 0).is_err());
         b[8 + 52] = 0;
         assert!(Frame::decode(T_DONE, &b[8..], |_| 0).is_err());
+    }
+
+    #[test]
+    fn sparse_images_and_caps_roundtrip_and_reject_invalid() {
+        use crate::vision::{sparse_payload, suffix_mask, IMAGE_DIM, IMAGE_TOKEN_ID};
+        // HelloEngine caps travel in FrameHeader::reserved (bytes 6..8)
+        let hello = HelloEngine {
+            version: VERSION,
+            max_context: 1024,
+            vocab_size: 128,
+            eos_id: 1,
+            max_sessions: 4,
+            name: "tp4".into(),
+            caps: HELLO_CAP_SPARSE_IMAGES,
+        };
+        let hb = Frame::HelloEngine(hello.clone()).encode();
+        let reserved = u16::from_le_bytes(hb[6..8].try_into().unwrap());
+        assert_eq!(reserved, HELLO_CAP_SPARSE_IMAGES);
+        assert_eq!(Frame::decode_with_reserved(T_HELLO_ENGINE, reserved, &hb[8..], |_| 0).unwrap(), Frame::HelloEngine(hello));
+        // Sparse payload with 0 present spans (all cached): 4 + 16*2 + 16 = 52 bytes
+        let mut prompt = vec![0u32; 12];
+        prompt[1..4].fill(IMAGE_TOKEN_ID);
+        prompt[5..9].fill(IMAGE_TOKEN_ID);
+        let zero = sparse_payload(&[1, 5], &[3, 4], &[11, 22], 0, 0, &[]);
+        assert_eq!(zero.len(), 4 + 16 * 2 + 16);
+        let s0 = Submit {
+            req_id: 1,
+            session_id: 2,
+            base_session_id: 0,
+            seed: 0,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            max_new_tokens: 4,
+            flags: FLAG_IMAGES | FLAG_IMAGES_SPARSE | FLAG_SCHEDULER_STATS,
+            n_top_logprobs: 0,
+            prefix_hint: 9,
+            stop_ids: vec![1],
+            prompt: prompt.clone(),
+            images: Some(zero),
+            prediction: Vec::new(),
+        };
+        let b0 = Frame::Submit(s0.clone()).encode();
+        assert_eq!(Frame::decode(T_SUBMIT, &b0[8..], |_| 0).unwrap(), Frame::Submit(s0.clone()));
+        assert_eq!(s0.image_spans().unwrap(), vec![(1, 3, 11), (5, 4, 22)]);
+        // Partial sparse payload: only span 1 present (4 rows)
+        let (lo, hi) = suffix_mask(1, 2);
+        let row_bytes = vec![0x55u8; 4 * IMAGE_DIM * 2];
+        let part = sparse_payload(&[1, 5], &[3, 4], &[11, 22], lo, hi, &row_bytes);
+        let s1 = Submit { images: Some(part), ..s0.clone() };
+        let b1 = Frame::Submit(s1.clone()).encode();
+        assert_eq!(Frame::decode(T_SUBMIT, &b1[8..], |_| 0).unwrap(), Frame::Submit(s1));
+        // Reject high mask bits past n_images
+        let bad_mask = sparse_payload(&[1, 5], &[3, 4], &[11, 22], 0b100, 0, &[]);
+        let sb = Submit { images: Some(bad_mask), ..s0.clone() };
+        assert!(Frame::decode(T_SUBMIT, &Frame::Submit(sb).encode()[8..], |_| 0).is_err());
+        // Reject FLAG_IMAGES_SPARSE without FLAG_IMAGES
+        let sf = Submit { flags: FLAG_IMAGES_SPARSE, images: None, ..s0 };
+        assert!(Frame::decode(T_SUBMIT, &Frame::Submit(sf).encode()[8..], |_| 0).is_err());
+        // DoneReason::NeedImages round-trips with cached_tokens = q
+        let d = Done {
+            req_id: 9,
+            reason: DoneReason::NeedImages,
+            prompt_tokens: 12,
+            cached_tokens: 4,
+            completion_tokens: 0,
+            queue_us: 0,
+            prefill_us: 0,
+            decode_us: 0,
+            stats: None,
+            error: String::new(),
+        };
+        let db = Frame::Done(d.clone()).encode();
+        assert_eq!(Frame::decode(T_DONE, &db[8..], |_| 0).unwrap(), Frame::Done(d));
     }
 }

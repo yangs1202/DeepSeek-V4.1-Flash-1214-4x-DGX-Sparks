@@ -144,10 +144,20 @@ struct Request {
   fe::SubmitHeader h{};
   std::vector<int32_t> stop, prompt;
   double t_recv = 0;
-  // vision (fe::kFlagImages): the image spans and their rows, bf16 [sum rows][kImageDim]; empty for text
+  // vision (fe::kFlagImages): the image spans and their rows, bf16 [sum present rows][kImageDim]; empty for text
   std::vector<fe::ImageSpan> spans;
+  uint64_t span_present_lo = ~0ull, span_present_hi = ~0ull;
   std::vector<uint16_t> img;
   std::vector<int32_t> pred;  // copy drafts (fe::kFlagPrediction): the client's prediction as token ids
+
+  bool span_has_rows(size_t i) const {
+    return i < 64 ? ((span_present_lo >> i) & 1ull) != 0 : (i < 128 && ((span_present_hi >> (i - 64)) & 1ull) != 0);
+  }
+  bool missing_image_rows(int q) const {
+    for (size_t i = 0; i < spans.size(); ++i)
+      if (weave::needs_image_rows(spans[i].start, spans[i].rows, q) && !span_has_rows(i)) return true;
+    return false;
+  }
 };
 
 struct Event {
@@ -159,8 +169,8 @@ struct Event {
 // A frame: header, fixed struct, then arrays.
 struct Frame {
   std::vector<char> buf;
-  explicit Frame(uint16_t type) : buf(sizeof(fe::FrameHeader)) {
-    const fe::FrameHeader h{0, type, 0};
+  explicit Frame(uint16_t type, uint16_t reserved = 0) : buf(sizeof(fe::FrameHeader)) {
+    const fe::FrameHeader h{0, type, reserved};
     std::memcpy(buf.data(), &h, sizeof h);
   }
   template <class T>
@@ -324,7 +334,11 @@ class Io {
       std::memcpy(&r.h, p.data(), sizeof r.h);
       const size_t npred = (r.h.flags & fe::kFlagPrediction) ? r.h.reserved : 0;  // copy drafts: the prediction
       const size_t base = sizeof r.h + 4 * (size_t(r.h.n_stop_ids) + r.h.n_prompt + npred);
-      if (!(r.h.flags & fe::kFlagImages) ? p.size() != base : p.size() < base + 4) return false;
+      if (!(r.h.flags & fe::kFlagImages)) {
+        if ((r.h.flags & fe::kFlagImagesSparse) || p.size() != base) return false;
+      } else if (p.size() < base + 4) {
+        return false;
+      }
       r.stop.resize(r.h.n_stop_ids);
       r.prompt.resize(r.h.n_prompt);
       const char* a = p.data() + sizeof r.h;
@@ -336,21 +350,35 @@ class Io {
         for (int32_t& t : r.pred)
           if (t < 0 || t >= model::kVocab) t = -1;  // never a draft
       }
-      if (r.h.flags & fe::kFlagImages) {  // vision: n, the spans, their rows
+      if (r.h.flags & fe::kFlagImages) {  // vision: n, the spans, [sparse present mask], their rows
         uint32_t ni = 0;
         std::memcpy(&ni, p.data() + base, 4);
-        if (ni < 1 || ni > fe::kMaxImages || p.size() < base + 4 + ni * sizeof(fe::ImageSpan)) return false;
+        const bool sparse = (r.h.flags & fe::kFlagImagesSparse) != 0;
+        const size_t mask_bytes = sparse ? 16 : 0;
+        if (ni < 1 || ni > fe::kMaxImages || p.size() < base + 4 + ni * sizeof(fe::ImageSpan) + mask_bytes)
+          return false;
         r.spans.resize(ni);
         std::memcpy(r.spans.data(), p.data() + base + 4, ni * sizeof(fe::ImageSpan));
-        size_t rows = 0;
-        for (const auto& s : r.spans) {
-          if (s.rows < 3 || s.rows > fe::kMaxImageRows) return false;
-          rows += s.rows;
+        const uint64_t valid_lo = ni >= 64 ? ~0ull : ((1ull << ni) - 1ull);
+        const uint64_t valid_hi = ni > 64 ? ((1ull << (ni - 64)) - 1ull) : 0ull;
+        if (sparse) {
+          std::memcpy(&r.span_present_lo, p.data() + base + 4 + ni * sizeof(fe::ImageSpan), 8);
+          std::memcpy(&r.span_present_hi, p.data() + base + 4 + ni * sizeof(fe::ImageSpan) + 8, 8);
+          if ((r.span_present_lo & ~valid_lo) || (r.span_present_hi & ~valid_hi)) return false;
+        } else {
+          r.span_present_lo = valid_lo;
+          r.span_present_hi = valid_hi;
         }
-        const size_t off = base + 4 + ni * sizeof(fe::ImageSpan);
+        size_t rows = 0;
+        for (size_t i = 0; i < r.spans.size(); ++i) {
+          const auto& s = r.spans[i];
+          if (s.rows < 3 || s.rows > fe::kMaxImageRows) return false;
+          if (r.span_has_rows(i)) rows += s.rows;
+        }
+        const size_t off = base + 4 + ni * sizeof(fe::ImageSpan) + mask_bytes;
         if (p.size() != off + rows * fe::kImageDim * 2) return false;
         r.img.resize(rows * fe::kImageDim);
-        std::memcpy(r.img.data(), p.data() + off, r.img.size() * 2);
+        if (!r.img.empty()) std::memcpy(r.img.data(), p.data() + off, r.img.size() * 2);
       }
       r.conn = c;
       r.t_recv = now_s();
@@ -618,8 +646,9 @@ void add(DecodeEnd& a, const DecodeEnd& b) {
 
 class Server {
  public:
-  Server(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o, Io& io, size_t budget)
-      : m_(m), ring_(ring), wd_(wd), o_(o), io_(io), budget_(budget), slot_(m.slots(), 0) {}
+  Server(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o, Io& io, size_t budget,
+         size_t pool_budget)
+      : m_(m), ring_(ring), wd_(wd), o_(o), io_(io), budget_(budget), pool_budget_(pool_budget), slot_(m.slots(), 0) {}
 
   // Requests let go after their session's last one ended first, then those that waited for a slot (when
   // one is there), then the front-end's frames, then the work in flight: with prompt reads in progress a
@@ -664,11 +693,18 @@ class Server {
         }
       }
       serviced_event = true;
-      if (!ready_.empty()) {
+      static const bool loop_serial_req =
+          getenv("DSGB10_SERIAL_REQ") && atoi(getenv("DSGB10_SERIAL_REQ")) > 0;
+      // With opt-in serial admission enabled, keep global FIFO fairness: an older waiter must be
+      // considered before a same-session continuation moved into ready_.
+      if (!loop_serial_req && !ready_.empty()) {
         admit(ready_.front());
         ready_.pop_front();
       } else if (!wait_.empty() && admit(wait_.front(), true)) {
         continue;
+      } else if (!ready_.empty()) {
+        admit(ready_.front());
+        ready_.pop_front();
       } else if (io_.pop(e, rot_.empty() && reads_.empty() ? 250 : 0)) {
         if (e.release) {
           if (flying_.count(e.session)) later_.insert(e.session);
@@ -790,6 +826,7 @@ class Server {
     for (size_t s = 0; s < slot_.size(); ++s) {
       const auto it = slot_[s] ? sess_.find(slot_[s]) : sess_.end();
       c.live[s] = it == sess_.end() ? 0 : it->second.h;
+      if (!slot_[s] && (int)s != c.slot && (int)s != c.slot2) c.empty |= 1u << s;
     }
     bcast(ring_, c);
     apply_ops(m_, c);
@@ -948,8 +985,8 @@ class Server {
     const bool disk = m_.state_disk_capacity() > 0;
     std::vector<StateOp> v;
     std::vector<uint64_t> out;
-    size_t bytes = m_.state_bytes();
-    while (bytes > budget_) {
+    size_t bytes = m_.state_bytes(), live = m_.kv_bytes();
+    while (bytes > budget_ || bytes + live > pool_budget_) {
       auto victim = sess_.end();
       for (auto it = sess_.begin(); it != sess_.end(); ++it)
         if (it->first != keep && !flying_.count(it->first) && std::find(out.begin(), out.end(), it->first) == out.end() &&
@@ -961,6 +998,7 @@ class Server {
       std::printf("serve: %s session %016llx (%.1f MiB, %zu positions)\n", disk ? "spill" : "evict",
                   (unsigned long long)victim->first, b / 1048576.0, victim->second.hist.size());
       bytes -= std::min(bytes, b);
+      if (victim->second.slot >= 0) live -= std::min(live, m_.kv_bytes(victim->second.slot));
       if (disk) {
         if (victim->second.slot >= 0) persist_slot(victim->second.slot, true);  // what it holds live goes with it
         v.push_back({kStSpill, victim->second.h, 0, 0});
@@ -1141,7 +1179,12 @@ class Server {
   bool admit(Request& pending, bool waiting = false) {
     const bool cancelled = Io::cancelled(pending);
     const bool busy = flying_.count(pending.h.session_id);
-    if (!cancelled && !busy && ((!waiting && m_.kv_pool() && !wait_.empty()) || !can_start(pending))) {
+    // Opt-in (DSGB10_SERIAL_REQ=1): queue a new request while any flight is active so a second
+    // request's prefill cannot contend with the active request's decode. Off by default because it
+    // trades concurrent serving for per-stream latency/wall time under long-context contention.
+    static const bool serial_req = getenv("DSGB10_SERIAL_REQ") && atoi(getenv("DSGB10_SERIAL_REQ")) > 0;
+    const bool blocked = serial_req && !flying_.empty();
+    if (!cancelled && !busy && ((!waiting && m_.kv_pool() && !wait_.empty()) || !can_start(pending) || blocked)) {
       if (waiting) return false;
       if (m_.kv_pool()) std::printf("kvpool: wait need=%d used=%d queue=%zu\n",
                                     need_clamped(pending), pool_used(), wait_.size() + 1);
@@ -1182,7 +1225,10 @@ class Server {
     reads_.emplace_back();
     const auto it = std::prev(reads_.end());
     it->f = std::move(f);
-    begin(*it, {});
+    if (!begin(*it, {})) {
+      reads_.erase(it);
+      return;
+    }
     if (parked_.active) {  // DSGB10_PF_NEST: only a read that fits the side buffers runs before the chunk goes on
       if (!nestable(*it)) return;
       nest_serial_ = it->serial;
@@ -1610,10 +1656,28 @@ class Server {
     Session* src = S;
     uint64_t src_id = h.session_id;
     if (!S && h.base_session_id) src = find(h.base_session_id), src_id = h.base_session_id;
+    // Check sparse-image availability before mutating any slot or KV reservation.
+    const int need = need_clamped(f.rq);
+    const bool src_will_live =
+        src && ((S && S->slot >= 0 && fits(S->slot, need)) ||
+                (!S && src->slot >= 0 && !m_.kv_pool() && !flying_.count(src_id) && fits(src->slot, need)));
+    const int p = src ? clamp_image_prefix(std::min(lcp(src->hist, prompt), n - 1), src->img_spans, f.rq.spans) : 0;
+    const Plan pl = src ? choose(*src, src_will_live, p, n) : Plan{};
+    const int q = pl.q;
+    if (f.rq.missing_image_rows(q)) {
+      if (!resume) {
+        std::printf("serve: req %llu images: sparse submit needs rows past reused %d, asking front-end\n",
+                    (unsigned long long)h.req_id, q);
+        io_.done(f.rq, fe::kNeedImages, (uint32_t)q, 0, f.t_start, 0, "");
+        io_.forget(f.rq);
+        flying_.erase(h.session_id);
+        return false;
+      }
+      return ended(f, fe::kError);
+    }
     // the session's own slot. A fork takes its base's when no request of the base is in flight: the base's
     // state goes to the store, and the fork goes on from it in place. A base in flight keeps its slot; its
     // state goes to the store, and the fork starts from there in a slot of its own.
-    const int need = need_clamped(f.rq);
     int s = S ? S->slot : -1;
     if (m_.kv_pool() && s >= 0) die("kv pool: inactive session still owns a slot");
     if (s >= 0 && !fits(s, need)) persist_slot(s, true), s = -1;  // a small slot: the session moves to a big one
@@ -1625,9 +1689,6 @@ class Server {
     if (s < 0) die("serve: no slot for request %llu", (unsigned long long)h.req_id);  // admit() saw one
     if (m_.kv_pool()) reserve_kv(s, need);
     const bool src_live = src && src->slot == s;
-    const int p = src ? clamp_image_prefix(std::min(lcp(src->hist, prompt), n - 1), src->img_spans, f.rq.spans) : 0;
-    const Plan pl = src ? choose(*src, src_live, p, n) : Plan{};
-    const int q = pl.q;
     r.src_pf = src ? src->pf : 0;  // WARM: the source's prefill frontier (S may be src: read it now)
     r.all_pf = true;               // every row of this run went through the prefill path
     NVTX_RANGE("req %llu new %d ctx %d %s", (unsigned long long)h.req_id, n - q, n, kHow[pl.how]);
@@ -1670,6 +1731,7 @@ class Server {
       ns.h = next_h_++;
       S = &sess_.emplace(h.session_id, std::move(ns)).first->second;
     }
+    if (!m_.kv_pool()) v.push_back({kStKvTrim, s, n, 0});  // what the slot's last session had past this prompt
     if (src) {
       if (!src_live && q > 0) v.push_back({kStLoad, src->h, q, 0});
       if (pl.how == kSnap) v.push_back({kStRestore, src->h, pl.snap, 0});
@@ -2395,12 +2457,16 @@ class Server {
   // True only when this read installed shared model state.
   bool images(const Request& rq, int q) {
     std::vector<size_t> keep;
-    std::vector<size_t> offs(rq.spans.size());  // each span's rows' offset in rq.img
+    std::vector<size_t> offs(rq.spans.size());  // each present span's rows' offset in rq.img
     size_t acc = 0, rows = 0;
     for (size_t i = 0; i < rq.spans.size(); ++i) {
       const fe::ImageSpan& sp = rq.spans[i];
-      offs[i] = acc, acc += sp.rows;
-      if (weave::needs_image_rows(sp.start, sp.rows, q)) keep.push_back(i), rows += sp.rows;
+      offs[i] = acc;
+      if (rq.span_has_rows(i)) acc += sp.rows;
+      if (weave::needs_image_rows(sp.start, sp.rows, q)) {
+        if (!rq.span_has_rows(i)) die("serve: req %llu missing rows for image span %zu", (unsigned long long)rq.h.req_id, i);
+        keep.push_back(i), rows += sp.rows;
+      }
     }
     if (keep.empty()) {
       std::printf("serve: req %llu images: %zu spans, all within the reused %d tokens, nothing to send\n",
@@ -2529,15 +2595,23 @@ class Server {
   }
   // Peeking the oldest pending submit avoids pausing a full batch just to
   // move another request from the input queue to the capacity queue.
+  static bool serial_req_on() {
+    static const bool on = getenv("DSGB10_SERIAL_REQ") && atoi(getenv("DSGB10_SERIAL_REQ")) > 0;
+    return on;
+  }
+  // True while an active flight holds the opt-in serial-admission gate: queued requests cannot be
+  // admitted until it finishes, so they must not count as imminent admissions for pause/burst/ramp.
+  bool serial_gated() const { return serial_req_on() && !flying_.empty(); }
   const Request* pending_admission() const {
+    if (serial_gated()) return nullptr;
     if (!wait_.empty()) return &wait_.front();
     if (!ready_.empty()) return &ready_.front();
     return io_.next_submit();
   }
   bool pause_for_admission(bool retiring = false) const {
     const Request* next = pending_admission();
+    if (retiring && (next || (serial_req_on() && !wait_.empty()))) return true;  // finish() releases its extent only after this run
     if (!next) return false;
-    if (retiring) return true;  // finish() releases its extent only after this run
     if (!m_.kv_pool()) return o_.slice > 0 || pick_slot({}) >= 0;
     return Io::cancelled(*next) || flying_.count(next->h.session_id) || can_start(*next);
   }
@@ -3256,13 +3330,14 @@ class Server {
       std::snprintf(sl + at, sizeof sl - at, "; done sent %.1f ms before its run returned", 1e3 * (now_s() - f.t_done));
     }
     std::printf("serve: req %llu session %016llx: prompt %u, reused %d (%s), prefill %.1f ms (%.0f tok/s), %zu tokens "
-                "in %.1f ms (%.1f tok/s), %s; store %.1f MiB; session %d positions, %.1f MiB, %zu window snapshots%s\n",
+                "in %.1f ms (%.1f tok/s), %s; store %.1f MiB, live KV %.1f MiB; session %d positions, %.1f MiB, %zu window snapshots%s\n",
                 (unsigned long long)h.req_id, (unsigned long long)h.session_id, h.n_prompt, f.q, kHow[f.pl.how],
                 1e3 * (f.t_first > 0 ? f.t_first - f.t_start : 0.0),
                 (h.n_prompt - f.q) / std::max(1e-9, f.t_first - f.t_start), f.out.size(), 1e3 * t_dec,
                 f.decoded / std::max(1e-9, t_dec),
                 why == fe::kStop ? "stop" : why == fe::kLength ? "length" : why == fe::kCancelled ? "cancelled" : "context",
-                m_.state_bytes() / 1048576.0, S ? (int)S->hist.size() : 0, si.bytes / 1048576.0, si.snaps.size(), sl);
+                m_.state_bytes() / 1048576.0, m_.kv_bytes() / 1048576.0, S ? (int)S->hist.size() : 0,
+                si.bytes / 1048576.0, si.snaps.size(), sl);
     if (f.decode_budget.extras)
       std::printf("serve: req %llu extra decode steps: %u in %.1f ms\n", (unsigned long long)h.req_id,
                   f.decode_budget.extras, 1e-3 * f.decode_budget.spent_us);
@@ -3292,6 +3367,7 @@ class Server {
   const ServeOptions& o_;
   Io& io_;
   const size_t budget_;  // the store's bytes kept between requests (the rest: room for the next one)
+  const size_t pool_budget_;  // and with the live KV's: of the pool that backs both
   std::map<uint64_t, Session> sess_;
   std::vector<uint64_t> slot_;  // the session whose working state each slot holds (0: none)
   std::deque<Flight> rot_;      // requests between their first token and their end, in turn
@@ -3384,9 +3460,11 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   // one holds ~0.25 GiB); a request that needs more evicts in the store (model.h state_reserve)
   const size_t cap = std::min(o.budget, m.state_capacity()), room = std::max<size_t>(256ull << 20, cap / 16);
   const size_t budget = cap > room ? cap - room : 0;
+  const size_t pool = m.state_pool(), pool_budget = pool > room ? pool - room : 0;
   hi.max_sessions = (uint32_t)std::max<size_t>(1, budget / (64ull << 20));
   hi.name_len = (uint32_t)o.name.size();
-  Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take(), o.max_ctx);
+  Io io(o.socket, Frame(fe::kHelloEngine, fe::kCapSparseImages).add(&hi).add(o.name.data(), o.name.size()).take(),
+        o.max_ctx);
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);
   end_early();  // its line in the start log
@@ -3395,7 +3473,7 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
                 "%d ms of decode steps after each\n",
                 o.prefill_rows, o.weave_rows > 0 ? std::min(o.weave_rows, o.prefill_rows) : o.prefill_rows,
                 o.weave_ms);
-  Server s(m, ring, wd, o, io, budget);
+  Server s(m, ring, wd, o, io, budget, pool_budget);
   s.load_kept();
   s.loop();
   if (g_prof) CUDA_CHECK(cudaProfilerStop());

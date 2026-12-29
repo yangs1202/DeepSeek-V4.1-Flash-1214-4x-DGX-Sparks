@@ -37,6 +37,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "attn/attn.h"
@@ -419,14 +420,10 @@ void run(const Opts& o) {
     }
     base.s1 = d[0], base.s3 = d[1], base.s2 = d[2];
     const size_t nc13 = dsk::scale_code_words(kPool, 576, kD / 32), nc2 = dsk::scale_code_words(kPool, kD, 576 / 32);
-    uint32_t* dc;
-    CUDA_CHECK(cudaMalloc(&dc, (2 * nc13 + nc2) * 4));
-    int b[3];
-    double f[3];
-    for (int i = 0; i < 3; ++i) {
-      f[i] = dsk::scale_code(d[i], kPool, i < 2 ? 576 : kD, i < 2 ? kD / 32 : 576 / 32, dc + i * nc13, &b[i], 0);
-      code[i].code = dc + i * nc13, code[i].base4 = (uint32_t)b[i] * 0x01010101u;
-    }
+    const dsk::CodedScales cs = dsk::code_scales(base, kPool, 0);
+    code[0] = std::exchange(base.c1, {}), code[1] = std::exchange(base.c3, {}), code[2] = std::exchange(base.c2, {});
+    const int b[3] = {(int)(code[0].base4 & 0xFF), (int)(code[1].base4 & 0xFF), (int)(code[2].base4 & 0xFF)};
+    const double* f = cs.share;
     size_t raw[3] = {0, 0, 0};  // groups (a step's 32 bytes of an L3 tile) holding a value off {b, b + 1}
     for (int i = 0; i < 3; ++i)
       for (size_t g = 0; g < h[i].size(); g += 32)

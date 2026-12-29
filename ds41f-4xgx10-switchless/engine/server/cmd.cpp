@@ -22,6 +22,7 @@
 #include "model/nvtx.h"
 #include "model/spec_batch.h"
 #include "server/copy.h"
+#include "server/memwatch.h"
 
 namespace srv {
 
@@ -58,15 +59,35 @@ void pin_self(int cpu) {
   pthread_setaffinity_np(pthread_self(), sizeof set, &set);
 }
 
-Watchdog::Watchdog(int timeout_s, comm::Ring& ring) {
-  th = std::thread([this, timeout_s, &ring] {
-    while (!stop) {
+Watchdog::Watchdog(int timeout_s, comm::Ring& ring, int rank, uint64_t mem_floor) {
+  th = std::thread([this, timeout_s, &ring, rank, mem_floor] {
+    constexpr double gib = 1073741824.0;
+    memwatch::State mem{mem_floor};
+    for (unsigned tick = 0; !stop; ++tick) {
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
       const double t = started;
       if (t > 0 && now_s() - t > timeout_s) {
         std::fprintf(stderr, "watchdog: step running for %d s, aborting\n%s\n", timeout_s, ring.describe().c_str());
         std::fflush(stderr);
         _exit(3);
+      }
+      if (tick % 2) continue;  // the memory once a second
+      const uint64_t avail = memwatch::available();
+      switch (mem.step(avail)) {
+        case memwatch::Say::kNothing: break;
+        case memwatch::Say::kLow:
+          std::fprintf(stderr, "WARN: rank %d: this box is low on memory: %.2f GiB available\n", rank, avail / gib);
+          break;
+        case memwatch::Say::kClear:
+          std::fprintf(stderr, "rank %d: %.2f GiB available again (the least was %.2f)\n", rank, avail / gib,
+                       mem.least / gib);
+          break;
+        case memwatch::Say::kLeave:  // status 3 and no core, as for a dead peer: the ring goes down and the
+                                     // service starts it again, where a box out of memory takes itself down
+          std::fprintf(stderr, "rank %d: %.2f GiB available, under the floor of %.2f (--mem-floor-mib): leaving the ring\n",
+                       rank, avail / gib, mem_floor / gib);
+          std::fflush(stderr);
+          _exit(3);
       }
     }
   });
@@ -94,6 +115,7 @@ void apply_state(model::Model& m, const StateOp& o) {
     case kStUnspillWindowFirst: m.state_unspill(o.h, o.a, o.b, true); break;
     case kStKvBind: m.bind_kv(o.h, o.a, o.b); break;
     case kStKvMove: m.bind_kv(o.h, o.a, m.slot_ctx(o.h), o.b); break;
+    case kStKvTrim: m.kv_trim(o.h, o.a); break;
     case kStKeep: m.state_keep((uint64_t)(uint32_t)o.a | (uint64_t)(uint32_t)o.b << 32); break;
     default: die("state: unknown operation %d", o.op);
   }
@@ -101,16 +123,18 @@ void apply_state(model::Model& m, const StateOp& o) {
 
 void apply_ops(model::Model& m, const Cmd& c) {
   if (c.slot >= 0) m.use_slot(c.slot);
-  std::vector<int> pin;
+  for (int s = 0; s < m.slots(); ++s)
+    if (c.empty >> s & 1) m.kv_trim(s, model::Model::kKvIdle);
+  std::vector<int> pin, in_slots;
   for (int i = 0; i < c.n_ops; ++i) {
-    if (c.ops[i].op == kStKvBind || c.ops[i].op == kStKvMove) continue;
+    if (c.ops[i].op == kStKvBind || c.ops[i].op == kStKvMove || c.ops[i].op == kStKvTrim) continue;
     pin.push_back(c.ops[i].h);
     if (c.ops[i].op == kStCopySnaps) pin.push_back(c.ops[i].a);
   }
   if (c.handle >= 0) pin.push_back(c.handle);
   for (const int32_t h : c.live)
-    if (h > 0) pin.push_back(h);
-  m.state_pin(pin);
+    if (h > 0) in_slots.push_back(h);
+  m.state_pin(pin, in_slots);
   for (int i = 0; i < c.n_ops; ++i) apply_state(m, c.ops[i]);
 }
 
@@ -711,7 +735,7 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
       if (retiring) *retiring = true;
     }
   }
-  m.state_pin(pin);  // the sessions' stored state, while snapshots make room
+  m.state_pin({}, pin);  // the sessions' stored state, while snapshots make room; the slots hold their pages' KV
   struct Step {
     uint64_t id = 0;
     int R = 0;
@@ -955,7 +979,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       if (retiring) *retiring = true;
     }
   }
-  m.state_pin(pin);  // the sessions' stored state, while snapshots make room
+  m.state_pin({}, pin);  // the sessions' stored state, while snapshots make room; the slots hold their pages' KV
   // entry k's window snapshots up to kv_end (positions below it hold its history's KV; the ring holds
   // s - 128 .. s - 1), in its slot
   auto snaps = [&](int k, int kv_end) {

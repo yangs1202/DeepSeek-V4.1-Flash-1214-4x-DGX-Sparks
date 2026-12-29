@@ -1,6 +1,5 @@
 #include "model/attic.h"
 
-#include <dlfcn.h>
 #include <errno.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -15,6 +14,8 @@
 #include <fstream>
 #include <vector>
 
+#include "model/vmm.h"
+
 namespace model::attic {
 namespace {
 
@@ -22,86 +23,6 @@ constexpr const char* kDefaultSock = "/run/spark-attic/attic.sock";
 constexpr const char* kDefaultKeyFile = "/etc/spark-attic/key";
 constexpr size_t kKeyMax = 127;
 constexpr size_t kReplyMax = 4096;
-
-// Minimal CUDA driver ABI declarations (loaded dynamically from libcuda.so.1).
-constexpr int kCuMemAllocPinned = 1;
-constexpr int kCuMemLocDevice = 1;
-constexpr int kCuMemHandleNone = 0;
-constexpr int kCuMemHandlePosixFd = 1;
-constexpr int kCuMemAccessRW = 3;
-constexpr int kCuMemGranMin = 0;
-
-struct CuMemLocation {
-  int type;
-  int id;
-};
-struct CuMemAllocProp {
-  int type;
-  int requestedHandleTypes;
-  CuMemLocation location;
-  void* win32HandleMetaData;
-  unsigned char allocFlags[8];
-};
-struct CuMemAccessDesc {
-  CuMemLocation location;
-  int flags;
-};
-
-struct CudaVmm {
-  using FnGran = int (*)(size_t*, const CuMemAllocProp*, int);
-  using FnImport = int (*)(uint64_t*, void*, int);
-  using FnCreate = int (*)(uint64_t*, size_t, const CuMemAllocProp*, uint64_t);
-  using FnReserve = int (*)(uint64_t*, size_t, size_t, uint64_t, uint64_t);
-  using FnMap = int (*)(uint64_t, size_t, size_t, uint64_t, uint64_t);
-  using FnSetAccess = int (*)(uint64_t, size_t, const CuMemAccessDesc*, size_t);
-  using FnUnmap = int (*)(uint64_t, size_t);
-  using FnFree = int (*)(uint64_t, size_t);
-  using FnRelease = int (*)(uint64_t);
-  using FnErrName = int (*)(int, const char**);
-
-  void* lib = nullptr;
-  FnGran gran = nullptr;
-  FnImport import_fd = nullptr;
-  FnCreate create = nullptr;
-  FnReserve reserve = nullptr;
-  FnMap map = nullptr;
-  FnSetAccess set_access = nullptr;
-  FnUnmap unmap = nullptr;
-  FnFree addr_free = nullptr;
-  FnRelease release = nullptr;
-  FnErrName err_name = nullptr;
-
-  bool ok() const { return lib && gran && import_fd && create && reserve && map && set_access && unmap && addr_free && release; }
-
-  std::string err(const char* what, int rc) const {
-    const char* name = nullptr;
-    if (err_name) err_name(rc, &name);
-    char buf[128];
-    std::snprintf(buf, sizeof buf, "%s: %s (%d)", what, name ? name : "CUDA_ERROR", rc);
-    return buf;
-  }
-};
-
-const CudaVmm& vmm() {
-  static CudaVmm api = [] {
-    CudaVmm c;
-    const char* path = std::getenv("SPARK_ATTIC_LIBCUDA");
-    c.lib = dlopen(path && *path ? path : "libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (!c.lib) return c;
-    c.gran = reinterpret_cast<CudaVmm::FnGran>(dlsym(c.lib, "cuMemGetAllocationGranularity"));
-    c.import_fd = reinterpret_cast<CudaVmm::FnImport>(dlsym(c.lib, "cuMemImportFromShareableHandle"));
-    c.create = reinterpret_cast<CudaVmm::FnCreate>(dlsym(c.lib, "cuMemCreate"));
-    c.reserve = reinterpret_cast<CudaVmm::FnReserve>(dlsym(c.lib, "cuMemAddressReserve"));
-    c.map = reinterpret_cast<CudaVmm::FnMap>(dlsym(c.lib, "cuMemMap"));
-    c.set_access = reinterpret_cast<CudaVmm::FnSetAccess>(dlsym(c.lib, "cuMemSetAccess"));
-    c.unmap = reinterpret_cast<CudaVmm::FnUnmap>(dlsym(c.lib, "cuMemUnmap"));
-    c.addr_free = reinterpret_cast<CudaVmm::FnFree>(dlsym(c.lib, "cuMemAddressFree"));
-    c.release = reinterpret_cast<CudaVmm::FnRelease>(dlsym(c.lib, "cuMemRelease"));
-    c.err_name = reinterpret_cast<CudaVmm::FnErrName>(dlsym(c.lib, "cuGetErrorName"));
-    return c;
-  }();
-  return api;
-}
 
 bool key_ok(const std::string& k) {
   if (k.empty() || k.size() > kKeyMax) return false;
@@ -252,7 +173,7 @@ bool json_u64(const std::string& json, const char* field, uint64_t& out) {
 size_t probe_largest(std::string* why) {
   Settings s;
   if (!load_settings(s, why)) return 0;
-  if (!vmm().ok()) {
+  if (!vmm::api().ok()) {
     if (why) *why = "libcuda.so.1 VMM symbols unavailable";
     return 0;
   }
@@ -273,16 +194,16 @@ size_t probe_largest(std::string* why) {
 Pool::~Pool() { release(); }
 
 void Pool::release() {
-  const CudaVmm& c = vmm();
+  const vmm::Api& c = vmm::api();
   if (va_ && c.ok()) {
-    if (attic_ > 0) c.unmap(va_, attic_);
-    if (total_ > attic_) c.unmap(va_ + attic_, total_ - attic_);
+    if (h_attic_) c.unmap(va_, attic_);
+    if (!h_sys_.empty()) c.unmap(va_ + attic_, h_sys_.size() * kSlice);
     c.addr_free(va_, total_);
   }
-  va_ = 0;
   if (h_attic_ && c.ok()) c.release(h_attic_);
-  if (h_sys_ && c.ok()) c.release(h_sys_);
-  h_attic_ = h_sys_ = 0;
+  for (const uint64_t h : h_sys_) c.release(h);
+  h_sys_.clear();
+  va_ = h_attic_ = 0;
   total_ = attic_ = 0;
   if (sock_ >= 0) {
     ::close(sock_);
@@ -290,120 +211,79 @@ void Pool::release() {
   }
 }
 
-bool Pool::reserve(size_t total_bytes, size_t attic_bytes, std::string* why) {
-  release();
-  total_bytes = total_bytes / kSlice * kSlice;
-  attic_bytes = std::min(total_bytes, attic_bytes / kSlice * kSlice);
-  if (total_bytes == 0 || attic_bytes == 0) {
-    if (why) *why = "zero size";
-    return false;
-  }
-  const CudaVmm& c = vmm();
-  if (!c.ok()) {
-    if (why) *why = "libcuda.so.1 VMM unavailable";
-    return false;
-  }
+// attic_bytes from atticd: its lease (sock_) and the memory behind it (h_attic_).
+bool Pool::borrow(size_t attic_bytes, std::string* why) {
   Settings s;
   if (!load_settings(s, why)) return false;
-
-  int sock = connect_attic(s, why);
-  if (sock < 0) return false;
-
+  sock_ = connect_attic(s, why);
+  if (sock_ < 0) return false;
   char req[256];
   std::snprintf(req, sizeof req, "{\"key\":\"%s\",\"op\":\"alloc\",\"size\":%llu}", s.key.c_str(),
                 (unsigned long long)attic_bytes);
   std::string reply;
   int dmabuf_fd = -1;
-  if (!ask(sock, req, reply, &dmabuf_fd, why)) {
-    ::close(sock);
-    return false;
-  }
+  if (!ask(sock_, req, reply, &dmabuf_fd, why)) return false;
   uint64_t got_size = 0;
   if (!json_u64(reply, "size", got_size) || got_size != attic_bytes) {
     ::close(dmabuf_fd);
-    ::close(sock);
     if (why) *why = "atticd returned unexpected slice size";
     return false;
   }
-
-  uint64_t h_attic = 0;
-  int rc = c.import_fd(&h_attic, reinterpret_cast<void*>(static_cast<uintptr_t>(dmabuf_fd)), kCuMemHandlePosixFd);
+  const vmm::Api& c = vmm::api();
+  const int rc =
+      c.import_fd(&h_attic_, reinterpret_cast<void*>(static_cast<uintptr_t>(dmabuf_fd)), vmm::kCuMemHandlePosixFd);
   ::close(dmabuf_fd);
   if (rc != 0) {
-    ::close(sock);
+    h_attic_ = 0;
     if (why) *why = c.err("cuMemImportFromShareableHandle", rc);
     return false;
   }
+  return true;
+}
 
-  const size_t sys_bytes = total_bytes - attic_bytes;
-  uint64_t h_sys = 0;
-  if (sys_bytes > 0) {
-    CuMemAllocProp prop{};
-    prop.type = kCuMemAllocPinned;
-    prop.requestedHandleTypes = kCuMemHandleNone;
-    prop.location = {kCuMemLocDevice, 0};
-    rc = c.create(&h_sys, sys_bytes, &prop, 0);
-    if (rc != 0) {
-      c.release(h_attic);
-      ::close(sock);
-      if (why) *why = c.err("cuMemCreate", rc);
-      return false;
+bool Pool::reserve(size_t total_bytes, size_t attic_bytes, std::string* why) {
+  release();
+  total_bytes = total_bytes / kSlice * kSlice;
+  attic_bytes = std::min(total_bytes, attic_bytes / kSlice * kSlice);
+  if (total_bytes == 0) {
+    if (why) *why = "zero size";
+    return false;
+  }
+  const vmm::Api& c = vmm::api();
+  if (!c.ok()) {
+    if (why) *why = "libcuda.so.1 VMM unavailable";
+    return false;
+  }
+  const auto fail = [&](const char* what, int rc) {
+    if (why && rc) *why = c.err(what, rc);
+    release();
+    return false;
+  };
+  if (attic_bytes > 0 && !borrow(attic_bytes, why)) return fail("", 0);
+  if (const int rc = c.reserve(&va_, total_bytes, kSlice, 0, 0)) {
+    va_ = 0;
+    return fail("cuMemAddressReserve", rc);
+  }
+  total_ = total_bytes, attic_ = attic_bytes;
+  if (attic_bytes > 0)
+    if (const int rc = c.map(va_, attic_bytes, 0, h_attic_, 0)) {
+      c.release(h_attic_);  // not mapped: release() would unmap it
+      h_attic_ = 0;
+      return fail("cuMemMap(attic)", rc);
     }
-  }
-
-  uint64_t va = 0;
-  rc = c.reserve(&va, total_bytes, kSlice, 0, 0);
-  if (rc != 0) {
-    if (h_sys) c.release(h_sys);
-    c.release(h_attic);
-    ::close(sock);
-    if (why) *why = c.err("cuMemAddressReserve", rc);
-    return false;
-  }
-
-  rc = c.map(va, attic_bytes, 0, h_attic, 0);
-  if (rc != 0) {
-    c.addr_free(va, total_bytes);
-    if (h_sys) c.release(h_sys);
-    c.release(h_attic);
-    ::close(sock);
-    if (why) *why = c.err("cuMemMap(attic)", rc);
-    return false;
-  }
-  if (sys_bytes > 0) {
-    rc = c.map(va + attic_bytes, sys_bytes, 0, h_sys, 0);
-    if (rc != 0) {
-      c.unmap(va, attic_bytes);
-      c.addr_free(va, total_bytes);
-      c.release(h_sys);
-      c.release(h_attic);
-      ::close(sock);
-      if (why) *why = c.err("cuMemMap(sys)", rc);
-      return false;
+  // One handle per slice: cuMemMap maps a handle from its start only, and the live KV maps a slice of the
+  // pool at an address of its own (live_kv.h).
+  h_sys_.reserve((total_bytes - attic_bytes) / kSlice);
+  for (size_t off = attic_bytes; off < total_bytes; off += kSlice) {
+    uint64_t h = 0;
+    if (const int rc = c.create_device(&h, kSlice)) return fail("cuMemCreate", rc);
+    if (const int rc = c.map(va_ + off, kSlice, 0, h, 0)) {
+      c.release(h);
+      return fail("cuMemMap(sys)", rc);
     }
+    h_sys_.push_back(h);
   }
-
-  CuMemAccessDesc acc{};
-  acc.location = {kCuMemLocDevice, 0};
-  acc.flags = kCuMemAccessRW;
-  rc = c.set_access(va, total_bytes, &acc, 1);
-  if (rc != 0) {
-    if (sys_bytes > 0) c.unmap(va + attic_bytes, sys_bytes);
-    c.unmap(va, attic_bytes);
-    c.addr_free(va, total_bytes);
-    if (h_sys) c.release(h_sys);
-    c.release(h_attic);
-    ::close(sock);
-    if (why) *why = c.err("cuMemSetAccess", rc);
-    return false;
-  }
-
-  sock_ = sock;
-  va_ = va;
-  h_attic_ = h_attic;
-  h_sys_ = h_sys;
-  total_ = total_bytes;
-  attic_ = attic_bytes;
+  if (const int rc = c.allow(va_, total_bytes)) return fail("cuMemSetAccess", rc);
   return true;
 }
 

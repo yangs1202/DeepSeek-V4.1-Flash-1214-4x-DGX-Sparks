@@ -1026,8 +1026,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   Spec& sp = *spec;
   sp.comm = std::make_unique<RingComm>(ch);
   if (sc) sp.comm->set_pf(sc);  // DSGB10_L2PF "d:" budgets (default: nothing launched)
-  sp.rope = dalloc<float2>((size_t)(opt.max_ctx + 8) * 32);
-  attn::rope_table_build(sp.rope, opt.max_ctx + 8, false, st);
+  sp.rope = rope_plain;
   // the drafter's mHC projections and router rows whole on every rank (dspark.h BlockW): 9 collectives fewer
   // in each draft, the same bits
   dspark::Weights dw = draft ? dspark::weights_from({draft, &wf}) : dspark::weights_from({&wf});
@@ -1069,18 +1068,10 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
       CUDA_CHECK(cudaFree(tmp));
     }
     if (d_sc_on) {
-      const size_t n13 = dsk::scale_code_words(dspark::kExperts, kInterTile, kDim / 32);
-      const size_t n2 = dsk::scale_code_words(dspark::kExperts, kDim, kInterTile / 32);
-      uint32_t* code = dalloc<uint32_t>(2 * n13 + n2);
-      int b1, b3, b2;
-      d_code_share += dsk::scale_code(b.moe.s1, dspark::kExperts, kInterTile, kDim / 32, code, &b1, st) / 3;
-      d_code_share += dsk::scale_code(b.moe.s3, dspark::kExperts, kInterTile, kDim / 32, code + n13, &b3, st) / 3;
-      d_code_share += dsk::scale_code(b.moe.s2, dspark::kExperts, kDim, kInterTile / 32, code + 2 * n13, &b2, st) / 3;
-      b.moe.c1 = {code, (uint32_t)b1 * 0x01010101u};
-      b.moe.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
-      b.moe.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
-      sp.whole.push_back(code);
-      d_code_bytes += (2 * n13 + n2) * 4;
+      const dsk::CodedScales cs = dsk::code_scales(b.moe, dspark::kExperts, st);
+      d_code_share += (cs.share[0] + cs.share[1] + cs.share[2]) / 3;
+      sp.whole.push_back(cs.mem);
+      d_code_bytes += cs.code_bytes + cs.raw_bytes;
     }
   }
   if (d_sc_on && rank == 0)
@@ -2102,6 +2093,7 @@ uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const 
     die("model: bad spec step R=%d pos0=%d (at most %d rows: one session's)", R, pos0, kMaxSessRows);
   for (int r = 0; r < R; ++r)
     if (tokens[r] < 0) die("model: launch_spec takes the step's tokens");
+  kv_ensure_step(cur_slot, pos0);
   const uint64_t n = n_steps;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   ops::StepIn& in = next_in(n, R, pos0, tokens, sp);
@@ -2129,6 +2121,7 @@ uint64_t Model::Impl::launch_verify(const Sampling& sp, const SpecCfg& c, int po
   dsk::l2pf_tune_tick();  // DSGB10_L2PF=@FILE
   if (!spec) die("model: launch_verify without bind_spec");
   if (pos_bound < 0) die("model: launch_verify(%d)", pos_bound);
+  kv_ensure_step(cur_slot, pos_bound);
   const uint64_t n = n_steps;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   const int32_t none = 0;
@@ -2229,6 +2222,8 @@ int Model::Impl::spec_batch_check(const SpecBatch& b, bool given) {
 uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
   dsk::l2pf_tune_tick();  // DSGB10_L2PF=@FILE
   spec_batch_check(b, true);
+  for (int k = 0; k < b.n; ++k)
+    if (b.on[k]) kv_ensure_step(b.slot[k], b.pos0[k]);
   const uint64_t n = n_steps;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   ops::StepIn& in = in_h[n % ops::kInSlots];
@@ -2277,6 +2272,9 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
   dsk::l2pf_tune_tick();  // DSGB10_L2PF=@FILE
   spec_batch_check(b, false);
   if (b.pos_bound < 0) die("model: launch_verify_batch(%d)", b.pos_bound);
+  // pos0: where the step before began, or this one; a step has at most kMaxRows rows
+  for (int k = 0; k < b.n; ++k)
+    if (b.on[k]) kv_ensure_step(b.slot[k], b.pos0[k]);
   const uint64_t n = n_steps;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   ops::StepIn& in = in_h[n % ops::kInSlots];

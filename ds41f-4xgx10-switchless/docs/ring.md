@@ -591,9 +591,10 @@ host side uses the same synchronous copies as `DSGB10_RSCHECK`, which ran.
   or an allgather does the same), and so round the ring. What each rank does with what its sockets show is
   `comm/peers.h`, model checked (`tests/peers_model.cpp`, `tests/peers_mutants.py`). Two cases close no
   socket. A rank that aborts where cores are written keeps its sockets open until the core is; the step
-  watchdog is then what is left. A box that loses power or a cable sends nothing: the others spin in
-  `wait_all` until the step watchdog, and an idle ring never notices (the watchdog is armed only inside a
-  step). Launchers must still time out and `pkill -x` the survivors (run4.sh does). `ring_test` prints
+  watchdog is then what is left. A box that loses power or a cable sends nothing: a rank that writes to it
+  leaves (3, no core) once its NIC's retries run out, naming that rank, and the others follow by their
+  sockets; an idle ring never notices (the watchdog is armed only inside a step). Launchers must still time
+  out and `pkill -x` the survivors (run4.sh does). `ring_test` prints
   `describe()` and exits after 20–60 s when a collective hangs.
 - **A shared GPU slows every rank.** With another job on rank 2's GPU (the golden reference), the
   10 KB all-reduce took 34 µs instead of 12. The ring runs at the pace of its slowest box, so the

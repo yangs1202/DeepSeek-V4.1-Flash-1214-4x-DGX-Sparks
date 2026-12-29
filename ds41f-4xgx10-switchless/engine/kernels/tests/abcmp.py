@@ -62,7 +62,7 @@ def mem(job, b, cfg):
         return None, '', ''
     t = open(fn, errors='replace').read()
     m = re.search(r'free device memory after the prefill buffers, ranks 0-3: ([0-9. ]+) GiB', t)
-    c = re.search(r"moe: the experts' scale codes[^\n]*", t)
+    c = re.search(r"moe: the experts' scale(?:s as)? codes[^\n]*", t)
     h = re.search(r'rank 0: the head coded[^\n]*', t)
     return ([float(x) for x in m.group(1).split()] if m else None), (c.group(0) if c else ''), (h.group(0) if h else '')
 

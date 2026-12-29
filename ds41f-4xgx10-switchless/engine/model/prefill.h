@@ -6,6 +6,7 @@
 
 #include "model/impl.h"
 #include "model/v17_flags.h"
+#include "model/vmm.h"
 
 namespace model::detail {
 
@@ -189,6 +190,7 @@ struct Prefill {
   int ced_end = -1;
   // Engram: two sets of lookups, so the next chunk's run while this one computes
   uint8_t *e_send[2][2], *e_gath, *e_xq, *e_xs, *e_part;
+  model::vmm::Growing e_send_mem[2][2], e_gath_mem;  // what backs e_send and e_gath: as much as the lookups needed
   uint32_t* e_off[2][2];
   int *e_usrc = nullptr, *e_umap = nullptr;  // device staging for exact Engram projection dedup
   int *e_usrc_h = nullptr, *e_umap_h = nullptr;  // pinned host staging

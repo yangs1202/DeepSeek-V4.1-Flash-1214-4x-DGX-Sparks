@@ -18,6 +18,7 @@
 #include "comm/collectives.h"
 #include "common/check.h"
 #include "kernels/dsk.h"
+#include "model/live_kv.h"
 #include "model/model.h"
 #include "model/ops.h"
 
@@ -84,16 +85,17 @@ struct LayerW {
 
 struct KvSrc {  // a kv-source layer's compressed KV, index keys and compressor carry (replicated)
   uint8_t *ckv, *csc, *ik, *iksc;
-  int cap;
+  int cap;   // entries a slot unit may hold
+  int step;  // entries from a unit to the next (LiveKv::step(cap): the addresses of whole chunks; the pool's: cap)
   float *carry_kv, *carry_sc;
   attn::Compressed compressed() const { return attn::Compressed{ckv, csc, cap}; }
   attn::IndexKeys keys() const { return attn::IndexKeys{ik, iksc, cap}; }
-  // session slots: slot s's buffers are slot 0's + s strides (whole caches of cap entries; the carries' 16
+  // session slots: slot s's buffers are slot 0's + s strides (whole caches of step entries; the carries' 16
   // rows of kHead floats)
-  size_t ckv_stride() const { return (size_t)cap * 256; }
-  size_t csc_stride() const { return (size_t)cap * 32; }
-  size_t ik_stride() const { return (size_t)cap * 64; }
-  size_t iksc_stride() const { return (size_t)cap * 4; }
+  size_t ckv_stride() const { return (size_t)step * 256; }
+  size_t csc_stride() const { return (size_t)step * 32; }
+  size_t ik_stride() const { return (size_t)step * 64; }
+  size_t iksc_stride() const { return (size_t)step * 4; }
   static constexpr size_t kCarryStride = 16 * kHead;  // floats
   KvSrc at(int s, int extent) const {
     KvSrc k = *this;
@@ -151,6 +153,7 @@ struct Model::Impl {
   int nslots = 1, cur_slot = 0;  // logical slots (the server's), the current one
   int nunits = 1, cur_unit = 0;  // physical units (config.h kUnitMul): what slot tables and strides index
   int unit_of[kMaxSlots] = {}, slot_ctx_[kMaxSlots] = {};
+  std::unique_ptr<detail::LiveKv> live;  // the memory behind kvs0 (live_kv.h; none with opt.kv_pool)
   int kv_unit[kMaxSlots] = {};  // address in kvs0, distinct from the window/Engram slot
   // Eager and paired prefill must see the same movable planes and fixed carries.
   detail::KvSrc slot_kv(int s, int k) const {
@@ -379,6 +382,10 @@ struct Model::Impl {
   // ---- chunks of many rows (prefill.cu) -----------------------------------------------------
   void prefill_alloc(comm::Ring* ring = nullptr);
   void prefill_buffers(detail::Prefill& p, int M);
+  dsw::WeightFile* file = nullptr;  // bind's, for the groups prefill_alloc replaces
+  // The steps read this rank's slices of layers 0 .. n - 1 in the gathered copies from now on; group g's go.
+  // Only at startup (prefill_init): a captured step graph holds the weights' addresses.
+  void use_gathered(int g, int n);
   void prefill_engram(int a, int M, int set);  // the Engram lookups of positions [a, a + M) (hist's tokens)
   void engram_apply_p(int L, int M, int set, int next_set_ag = -1);
   void boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb, const float* pre,
@@ -415,7 +422,17 @@ struct Model::Impl {
 
   // ---- sessions' saved state (state.cu) -----------------------------------------------------
   detail::Store& store_of();
-  void state_reserve(size_t bytes, size_t attic_bytes = 0);
+  void state_reserve(size_t bytes, size_t attic_bytes, size_t limit);
+  // Memory behind slot s's live KV for positions [0, to): before anything that writes them is queued. A step
+  // grows its session kStepRows further, past every row it may still choose on the device.
+  static constexpr int kStepRows = 4 * kMaxRows;
+  void kv_ensure(int s, int to) {
+    if (live && to > live->covered(s)) kv_grow(s, to);
+  }
+  void kv_ensure_step(int s, int pos) { kv_ensure(s, std::min(pos + kStepRows, slot_ctx_[s])); }
+  void kv_grow(int s, int to);
+  void kv_trim(int s, int to);  // slot s's session ends at `to`: the memory past it goes back
+  bool store_make_room(int h);  // state.cu: one stored session less; false: none may go
   uint8_t* store_alloc(int h, size_t bytes);  // a block of the pool for session h (evicting), or nullptr
   void store_release(uint8_t* p, size_t bytes);
   uint64_t state_kept_check(const std::string& base, uint64_t run_id, double max_age_s, size_t* bytes, std::string* why);

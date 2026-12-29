@@ -15,7 +15,7 @@
 
 이 저장소는 [MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks)를 fork한 것이다. upstream 릴리스를 그대로 받아오고, 그 위에 우리 운영 환경(4x DGX Spark, switchless ring)에서 필요했던 수정만 얹는다. 아래 본문은 upstream README 그대로다.
 
-- **기준 버전:** upstream v1.8 (`bf49b60`)
+- **기준 버전:** upstream v1.8 (`bf49b60`)에 `2e698ac`까지의 TP4 엔진·프런트엔드 및 기동 변경을 반영했다. TP3와 DERISKED 가중치 버전 변경은 제외했다.
 - **`main` 브랜치:** upstream 릴리스 + 아래 수정. upstream 새 릴리스를 받을 때마다 그 위에 다시 얹으므로 `main`의 이력은 바뀔 수 있다.
 - **upstream과의 관계:** 받아오기만 한다. 이 fork의 수정은 upstream에 PR로 올리지 않는다.
 
@@ -23,6 +23,7 @@ upstream 대비 수정한 것:
 
 | 커밋 | 파일 | 내용 |
 |---|---|---|
+| `feat(tp4): integrate upstream live KV and sparse image reuse` | `engine/common/frontend_protocol.h`, `frontend/src/protocol.rs`, `engine/model/prefill.cu` | 동적 KV와 세션 저장소를 공유하고 중첩 프리필 버퍼는 따로 유지한다. 이미지 생략 플래그는 기존 스케줄러 통계(32)와 겹치지 않도록 64를 사용한다. 엔진과 프런트엔드를 함께 업데이트한다. |
 | `perf(engine): budget extra solo decode steps during mixed TP4 prefill` | `ds41f-4xgx10-switchless/engine/server/serve.cpp`, `weave.h` | 단독 디코드가 프리필과 번갈아 실행될 때 시간 여유가 있는 차례에만 한 스텝을 추가한다. 반복 프리필 사이에도 디코드별 추가 시간 한도를 유지한다. [옵션과 검증](ds41f-4xgx10-switchless/docs/fair-weave.md) 참고. 기본값은 꺼짐이다. |
 | `fix(engine): report wide copy step timings and parse extended draft logs` | `ds41f-4xgx10-switchless/engine/server/serve.cpp`, `tools/stack4/stepms.py`, `bench/editbench.py`, `bench/multistream.py` | 단독 디코드에서 이미 측정한 8행 초과 복사 검증 단계의 GPU 시간도 출력한다. 기본 계측은 루프의 초기 단계와 마지막 단계를 제외한다. 분석 도구가 기존 로그와 6개 이상 후보 통계를 포함하는 확장 로그를 모두 읽도록 한다. 한 단계로 계획한 배치에서 재개 행 수 제한 전후를 기록하고, 한 단계 실행 시간과 여러 단계 사이의 간격을 나눠 집계한다. |
 | `perf(engine): budget mixed CED chunks and age waiting reads` | `ds41f-4xgx10-switchless/engine/server/serve.cpp`, `weave.h` | TP4에서 디코드 시간 예산으로 CED 청크 크기를 조절하고 오래 기다린 프리필에 우선권을 준다. 기본값은 꺼짐이다. [동작과 검증 방법](ds41f-4xgx10-switchless/docs/fair-weave.md) 참고. |

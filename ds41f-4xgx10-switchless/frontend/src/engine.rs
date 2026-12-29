@@ -157,8 +157,8 @@ async fn run(inner: Arc<Inner>) {
 async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String> {
     let (mut rd, mut wr) = stream.into_split();
     wr.write_all(&Frame::Hello { version: VERSION }.encode()).await.map_err(|e| e.to_string())?;
-    let (ty, p) = read_frame(&mut rd).await.map_err(|e| e.to_string())?.ok_or("closed before HELLO")?;
-    let hello = match Frame::decode(ty, &p, |_| 0)? {
+    let (ty, reserved, p) = read_frame(&mut rd).await.map_err(|e| e.to_string())?.ok_or("closed before HELLO")?;
+    let hello = match Frame::decode_with_reserved(ty, reserved, &p, |_| 0)? {
         Frame::HelloEngine(h) => h,
         f => return Err(format!("expected HELLO, got {f:?}")),
     };
@@ -185,14 +185,14 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
         }
     });
     let result = loop {
-        let (ty, p) = match read_frame(&mut rd).await {
+        let (ty, reserved, p) = match read_frame(&mut rd).await {
             Ok(Some(f)) => f,
             Ok(None) => break Ok(()),
             Err(e) => break Err(e.to_string()),
         };
         let frame = {
             let c = inner.conn.lock().unwrap();
-            Frame::decode(ty, &p, |id| c.pending.get(&id).map_or(0, |p| p.n_top))
+            Frame::decode_with_reserved(ty, reserved, &p, |id| c.pending.get(&id).map_or(0, |p| p.n_top))
         };
         match frame {
             Ok(Frame::Tokens(t)) => {
@@ -236,9 +236,9 @@ mod tests {
             });
             let client = EngineClient { inner: inner.clone() };
             let task = tokio::spawn(async move { connection(&inner, socket).await });
-            let (ty, payload) = read_frame(&mut peer).await.unwrap().unwrap();
-            assert!(matches!(Frame::decode(ty, &payload, |_| 0).unwrap(), Frame::Hello { version: VERSION }));
-            let hello = Frame::HelloEngine(HelloEngine { version: VERSION, max_context: 128, vocab_size: 10, eos_id: 1, max_sessions: 2, name: "test".into() });
+            let (ty, reserved, payload) = read_frame(&mut peer).await.unwrap().unwrap();
+            assert!(matches!(Frame::decode_with_reserved(ty, reserved, &payload, |_| 0).unwrap(), Frame::Hello { version: VERSION }));
+            let hello = Frame::HelloEngine(HelloEngine { version: VERSION, max_context: 128, vocab_size: 10, eos_id: 1, max_sessions: 2, name: "test".into(), caps: 0 });
             peer.write_all(&hello.encode()).await.unwrap();
             assert!(client.wait_connected(Duration::from_secs(2)).await.is_some());
 
@@ -262,8 +262,8 @@ mod tests {
             let (request, mut pending) = client.submit(submit(1)).unwrap();
             let (marker, mut marker_events) = client.submit(submit(2)).unwrap();
             for req_id in [request, marker] {
-                let (ty, payload) = read_frame(&mut peer).await.unwrap().unwrap();
-                assert!(matches!(Frame::decode(ty, &payload, |_| 0).unwrap(), Frame::Submit(s) if s.req_id == req_id));
+                let (ty, reserved, payload) = read_frame(&mut peer).await.unwrap().unwrap();
+                assert!(matches!(Frame::decode_with_reserved(ty, reserved, &payload, |_| 0).unwrap(), Frame::Submit(s) if s.req_id == req_id));
             }
 
             let tokens = |ids| Frame::Tokens(Tokens { req_id: request, ids, logprobs: None, top: None }).encode();

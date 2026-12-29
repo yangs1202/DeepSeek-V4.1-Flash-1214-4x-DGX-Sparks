@@ -11,6 +11,10 @@
 // (the same one on every rank), and an allocation that still finds no room is skipped: a snapshot not
 // taken, pages not saved, no end snapshot. Nothing in the store fails a request.
 //
+// The same pool backs the live KV (live_kv.h), in chunks of 2 MiB from its far end: a session growing in
+// its slot comes before what is stored. It evicts like any other block, and when only sessions in the
+// slots are left, their stored pages go: copies of what the slots hold.
+//
 // With a disk tier (Model::state_disk, spill.h) an evicted session is spilled instead: its blocks go to
 // a file of the same size on every rank, allocated by the same best fit, so every rank again holds the
 // same blocks at the same offsets. When the file is full, its least recently used sessions are dropped.
@@ -57,6 +61,8 @@ struct Pool {
   bool take_at(size_t off, size_t bytes);  // [off, off + round(bytes)) when it is free (kept sessions)
   void give_off(size_t off, size_t bytes);
   size_t largest() const;
+  // the last free [off, off + unit) with off a multiple of unit and at least `from`; kNone when there is none
+  size_t take_last(size_t unit, size_t from);
 };
 
 class SpillFile;
@@ -88,8 +94,9 @@ struct Store {
   };
   std::map<int, Sess> sess;
   Pool pool;
-  std::unique_ptr<attic::Pool> attic_pool;  // optional spark-attic VMM backing for pool.base
+  std::unique_ptr<attic::Pool> mem;  // what backs pool.base (attic.h: with spark-attic's memory first, if any)
   size_t bytes = 0;          // the pool's bytes in sessions' blocks
+  size_t limit = 0;          // and at most this many, however much the live KV leaves
   std::unique_ptr<SpillFile> disk;  // the disk tier (none: evicted sessions are freed)
   Pool dpool;                       // its file's offsets
   size_t dbytes = 0;                // the file's bytes in spilled sessions' blocks
@@ -100,6 +107,8 @@ struct Store {
   uint64_t loaded_gen = 0;                // the generation this run's store came from (0: none)
   uint64_t clock = 0;
   std::vector<int> pinned;   // the sessions the current command uses: never evicted during it
+  std::vector<int> in_slots;  // those of them that are only live in a slot: their pages may go (live KV first)
+  bool own_said = false;      // the live KV went past the pool, and the log says so
   std::vector<int> evicted;  // sessions evicted to make room, since rank 0's server last asked
   Sess& use(int h) {         // session h (made if new), used now
     Sess& s = sess[h];

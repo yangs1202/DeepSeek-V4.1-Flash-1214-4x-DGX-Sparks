@@ -17,12 +17,13 @@ namespace srv {
 double now_s();
 void pin_self(int cpu);
 
-// Aborts the process when a step hangs (a collective waiting on a dead peer spins forever).
+// Ends the process when a step hangs (a collective waiting on a dead peer spins forever), and watches this
+// box's memory (memwatch.h): says when it runs low, and leaves the ring when it stays under mem_floor bytes.
 struct Watchdog {
   std::atomic<double> started{0};
   std::atomic<bool> stop{false};
   std::thread th;
-  Watchdog(int timeout_s, comm::Ring& ring);
+  Watchdog(int timeout_s, comm::Ring& ring, int rank, uint64_t mem_floor);
   ~Watchdog();
 };
 
@@ -56,6 +57,7 @@ enum : int32_t {
   kStUnspillWindowFirst,  // state_unspill(h, a, b, true): prioritize window snapshot before end snapshot
   kStKvBind,       // h is a logical slot, a its new token offset, b its capacity
   kStKvMove,       // h slot moves left to a, preserving the first b positions at unchanged capacity
+  kStKvTrim,       // kv_trim(h, a): slot h's session goes on from a position at or below a
 };
 struct StateOp {
   int32_t op = 0, h = -1, a = 0, b = 0;
@@ -99,6 +101,7 @@ struct Cmd {
   // the store's handles of the sessions live in the slots (0: none): pinned like the command's own, so
   // that no allocation evicts the stored part of a session whose working state a slot holds
   int32_t live[model::kMaxSlots] = {};
+  uint32_t empty = 0;  // bit s: slot s holds no session, nor does this command use it (its live KV goes back)
   int32_t tokens[model::kMaxRows] = {};  // kCmdDecode: tokens[0] is the first step's
   model::Sampling sp{};
   int32_t max_new = 0;  // kCmdDecode: tokens to sample (the loop may compute one more position)

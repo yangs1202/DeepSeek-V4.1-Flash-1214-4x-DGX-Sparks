@@ -85,9 +85,28 @@ check_nodes
 ensure_cfmlp
 check_vision_host
 
+# Start and warm the vision side-encoder BEFORE dsgb10_rank claims ~107 GiB of unified memory,
+# so NVRM's contiguous CUDA context allocation (kgrctxAllocMainCtxBuffer) succeeds while zone Normal
+# is unfragmented and the engine's session store accounts for vision's resident footprint.
 # Close lifecycle lock FD 9 before spawning the detached supervisor.
-"$SERVICE_SH" "$ACTION" 9>&-
-start_vision_encoder
+if [[ "$ACTION" == restart ]]; then
+  stop_vision_encoder || true
+  "$SERVICE_SH" stop 9>&-
+  start_vision_encoder
+  if ! "$SERVICE_SH" start 9>&-; then
+    stop_vision_encoder || true
+    exit 1
+  fi
+elif ! service_dir_active "$SERVICE_ROOT"; then
+  start_vision_encoder
+  if ! "$SERVICE_SH" start 9>&-; then
+    stop_vision_encoder || true
+    exit 1
+  fi
+else
+  "$SERVICE_SH" start 9>&-
+  vision_is_running || start_vision_encoder
+fi
 "$SERVICE_SH" status 9>&-
 
 if [[ "$SKIP_SMOKE" != 1 ]]; then

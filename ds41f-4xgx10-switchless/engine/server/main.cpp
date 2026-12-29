@@ -41,8 +41,9 @@
 //     serve      rank 0 serves the front-end (docs/protocol.md) on --socket (default
 //                /tmp/dsgb10-engine.sock): sessions with exact prefix reuse (--snap-every positions
 //                between window snapshots, thinned with the distance from a session's end unless
-//                --snap-all; saved state in a pool reserved at startup: the smallest
-//                rank's free memory less --session-margin-gib, at most --session-gib; LRU, the evicted
+//                --snap-all; saved state in a pool reserved at startup, which the slots' live KV
+//                shares and comes first in: the smallest rank's free memory less --session-margin-gib
+//                (4), the saved state at most --session-gib of it; LRU, the evicted
 //                spilled to a file of --disk-gib (default 32; 0: none) in --disk-dir (default the
 //                fleet file's RANK<r>_SPILL), prefill in
 //                chunks of --prefill-rows (default 8192 with CED, else 4096 as in the other modes),
@@ -136,6 +137,7 @@
 #include "server/cmd.h"
 #include "server/copy.h"
 #include "server/golden.h"
+#include "server/memwatch.h"
 #include "server/serve.h"
 #include "weights/loader.h"
 
@@ -368,7 +370,8 @@ struct Args {
   int top_k = 0;
   uint32_t seed = 1;
   std::string socket = "/tmp/dsgb10-engine.sock";
-  double session_gib = 12, session_margin_gib = 2;
+  double session_gib = 12, session_margin_gib = 4;
+  int mem_floor_mib = 1024;  // under this MemAvailable the rank leaves the ring (memwatch.h; 0: never)
   double disk_gib = 32;  // serve: the store's disk tier (0: none)
   std::string disk_dir;  // its directory (default: the fleet's RANK<r>_SPILL)
   std::string disk_tag;  // its files' tag: rank<r>.<tag>.spill (none: rank<r>.spill)
@@ -472,6 +475,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--socket") a.socket = val();
     else if (s == "--session-gib") a.session_gib = std::atof(val().c_str());
     else if (s == "--session-margin-gib") a.session_margin_gib = std::atof(val().c_str());
+    else if (s == "--mem-floor-mib") a.mem_floor_mib = std::atoi(val().c_str());
     else if (s == "--disk-gib") a.disk_gib = std::atof(val().c_str());
     else if (s == "--disk-dir") a.disk_dir = val();
     else if (s == "--disk-tag") a.disk_tag = val();
@@ -787,18 +791,6 @@ uint64_t run_id(const Args& a) {
   return h;
 }
 
-// /proc/meminfo's MemAvailable (free pages and the page cache the kernel can reclaim), bytes
-size_t mem_available() {
-  FILE* f = std::fopen("/proc/meminfo", "r");
-  if (!f) return 0;
-  char line[256];
-  size_t kb = 0;
-  while (std::fgets(line, sizeof line, f))
-    if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
-  std::fclose(f);
-  return kb << 10;
-}
-
 // This process's resident host memory, bytes
 size_t resident() {
   FILE* f = std::fopen("/proc/self/statm", "r");
@@ -813,7 +805,7 @@ void mem_report(int rank, const char* when) {
   size_t dfree = 0, dtotal = 0;
   CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
   std::printf("rank %d: %s; free device memory %.2f GiB, available host memory %.2f GiB, resident %.2f GiB\n", rank,
-              when, dfree / 1073741824.0, mem_available() / 1073741824.0, resident() / 1073741824.0);
+              when, dfree / 1073741824.0, memwatch::available() / 1073741824.0, resident() / 1073741824.0);
 }
 
 }  // namespace
@@ -939,6 +931,7 @@ int main(int argc, char** argv) {
     }
     return true;
   };
+  lo.group = [](const dsw::DeviceTensor& t) { return model::Model::weight_group(t.name); };  // what startup replaces
   const dsw::LoadStats ls = wf.load(lo);
   std::printf("rank %d: %.2f GiB of weights in %.1f s (%.2f GB/s)\n", a.rank, ls.bytes / 1073741824.0, ls.seconds, ls.gbps);
   m.bind(wf, ring);
@@ -1011,7 +1004,8 @@ int main(int argc, char** argv) {
   // pages, and the page cache grows into them). The spec step's graphs of every context bucket first, then
   // the sessions' store: each rank offers its free device memory and its available host memory
   // (MemAvailable: free pages and page cache, less the Engram row cache still to grow), each less
-  // --session-margin-gib; every rank reserves the smallest offer, at most --session-gib.
+  // --session-margin-gib; every rank reserves the smallest offer, at most what the live KV needs with every
+  // slot full and the store then, or --session-gib when that is more.
   const std::string disk_dir = a.disk_dir;  // serve: from the fleet file unless given
   const std::string disk_tag = a.disk_tag.empty() ? "" : "." + a.disk_tag;
   const std::string disk_base = disk_dir + "/rank" + std::to_string(a.rank) + disk_tag;
@@ -1069,7 +1063,7 @@ int main(int argc, char** argv) {
     }
     size_t dfree = 0, dtotal = 0;
     CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
-    const size_t avail = mem_available(), margin = (size_t)(a.session_margin_gib * gib);
+    const size_t avail = memwatch::available(), margin = (size_t)(a.session_margin_gib * gib);
     // On unified-memory GPUs (e.g. GB10, cudaDevAttrIntegrated == 1), cudaMemGetInfo() reflects
     // Linux MemFree and excludes reclaimable Inactive(file) page cache. Use max(dfree, avail)
     // capped at dtotal so stale file cache on one rank cannot collapse the session store to 0 GiB.
@@ -1101,11 +1095,16 @@ int main(int argc, char** argv) {
       usable_min = std::min(usable_min, r.usable);
     }
     attic_min = attic_min / model::attic::kSlice * model::attic::kSlice;
+    // One pool for the live KV and the sessions stored: a whole context in every slot always fits, and what
+    // the slots do not use holds stored sessions, at most --session-gib. Between the two it has room for
+    // the stored state the running requests need when every slot is full.
+    const uint64_t kv_full = m.kv_full_bytes();
+    const uint64_t most = std::max(mine.limit, kv_full + std::min(mine.limit, uint64_t(2.0 * gib)));
     auto sys_for = [&](uint64_t m) { return usable_min > m ? usable_min - m : 0; };
     uint64_t eff_margin = margin;
     uint64_t sys_min = sys_for(eff_margin);
     const uint64_t floor_margin = (uint64_t)(2.0 * gib);
-    const uint64_t want_pool = (uint64_t)(1.0 * gib);
+    const uint64_t want_pool = kv_full + (uint64_t)(1.0 * gib);
     if (sys_min + attic_min < want_pool && eff_margin > floor_margin) {
       const uint64_t deficit = want_pool - (sys_min + attic_min);
       eff_margin -= std::min(deficit, eff_margin - floor_margin);
@@ -1114,11 +1113,23 @@ int main(int argc, char** argv) {
         std::printf("session store: relaxed margin from %.1f to %.1f GiB to keep headroom for the session store\n",
                     margin / gib, eff_margin / gib);
     }
-    uint64_t pool = std::min(mine.limit, sys_min + attic_min);
-    uint64_t attic_use = std::min(attic_min, pool) / model::attic::kSlice * model::attic::kSlice;
-    if (attic_use > 0) pool = pool / model::attic::kSlice * model::attic::kSlice;
-    m.state_reserve(pool, attic_use);
+    // the live KV cannot use atticd's memory (one handle for all of it: attic.h), so its part is beside that
+    uint64_t pool = std::min(most, sys_min + attic_min);
+    uint64_t attic_use = std::min(attic_min, pool > kv_full ? pool - kv_full : 0) / model::attic::kSlice * model::attic::kSlice;
+    if (pool < kv_full) {
+      if (usable_min < kv_full)
+        die("live KV: %d slots of %d positions may need %.2f GiB, and the smallest rank has %.2f GiB left: fewer --slots, "
+            "or a smaller --max-ctx", m.slots(), a.max_ctx, kv_full / gib, usable_min / gib);
+      pool = kv_full;
+      if (a.rank == 0)
+        std::fprintf(stderr, "WARN: %d slots of %d positions may need %.2f GiB, which cuts into the margin of %.1f GiB\n",
+                     m.slots(), a.max_ctx, kv_full / gib, eff_margin / gib);
+    }
+    pool = pool / model::attic::kSlice * model::attic::kSlice;
+    m.state_reserve(pool, attic_use, mine.limit);
     if (a.rank == 0) {
+      std::printf("KV pool: %.2f GiB on every rank for the live KV (%.2f GiB with every slot full) and the session store\n",
+                  m.state_pool() / gib, kv_full / gib);
       std::printf("session store: %.2f GiB on every rank (at most %.1f", m.state_capacity() / gib, a.session_gib);
       if (m.state_attic_capacity() > 0)
         std::printf(", including %.2f GiB from spark-attic display carveout", m.state_attic_capacity() / gib);
@@ -1141,7 +1152,7 @@ int main(int argc, char** argv) {
   pin_self(15);
   mem_report(a.rank, ("ready after " + std::to_string((int)(now_s() - t0)) + " s").c_str());
 
-  Watchdog wd(a.step_timeout_s, ring);
+  Watchdog wd(a.step_timeout_s, ring, a.rank, (uint64_t)std::max(0, a.mem_floor_mib) << 20);
   if (a.rank != 0) {  // follow rank 0
     follow(m, ring, wd, a.rank);
     mem_report(a.rank, "done");

@@ -541,7 +541,26 @@ fn enccheck(args: &[String]) {
     }
 }
 
+/// Freed large blocks go back to the system at once. glibc raises its mmap threshold to the size of the
+/// blocks a program frees (up to 32 MiB), and from then on such blocks come from the arenas of the threads
+/// that ask, where they stay once freed: a request of 50 full-size images (10 MB of rows each) left
+/// about 490 MiB behind, 1.6 GiB after four. Setting the threshold keeps it where it is.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn return_large_blocks() {
+    extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    const M_MMAP_THRESHOLD: i32 = -3;
+    // SAFETY: mallopt takes two ints and may be called at any time; main calls it before any thread starts.
+    if unsafe { mallopt(M_MMAP_THRESHOLD, 1 << 20) } != 1 {
+        eprintln!("mallopt(M_MMAP_THRESHOLD) refused: freed image data may stay resident");
+    }
+}
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn return_large_blocks() {}
+
 fn main() {
+    return_large_blocks();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("tokcheck") => tokcheck(&args),

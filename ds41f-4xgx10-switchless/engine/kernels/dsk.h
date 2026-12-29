@@ -241,27 +241,36 @@ void tile_fp4_288(const uint8_t* w, const uint8_t* s, uint8_t* wt, uint8_t* st, 
 // block scale of a layer's experts is one of two neighbours {b, b + 1}, so per 32-scale group (a tile's
 // step: the 32 bytes one warp-step reads) a 32-bit word holds them, bit 8j + g for byte j of group g's
 // word, and ((word >> g) & 0x01010101) + b * 0x01010101 rebuilds that word. A group with another value
-// is flagged and read raw, from the scales themselves, which stay. Per (expert, 16-row tile), in
+// is flagged and read raw. raw holds those groups' 32 bytes and nothing else, in the order of (expert, tile,
+// step), so the scales themselves (30 times the size) can go once they are coded. Per (expert, 16-row tile), in
 // code_block_words(P) words: the P steps' code words (0 for a raw group), then the raw flags (bit p of
-// word p / 32: step p), zero-padded to 16 bytes. code null: the kernels read the raw scales.
+// word p / 32: step p), then the index in raw of the tile's first raw group, zero-padded to 16 bytes; up to
+// kCodePacked steps the index is in the flag word instead, above its P flags. Step p's group is at that index +
+// the flags set below p. code null: the kernels read the scales.
 struct ScaleCode {
   const uint32_t* code = nullptr;
   uint32_t base4 = 0;  // b * 0x01010101
+  const uint8_t* raw = nullptr;
 };
-constexpr int code_block_words(int P) { return (P + (P + 31) / 32 + 3) / 4 * 4; }
+constexpr int kCodePacked = 16;
+constexpr int code_block_words(int P) { return (P + (P + 31) / 32 + (P > kCodePacked) + 3) / 4 * 4; }
 // Words of the code of scales [E][N][KB] (N % 16 == 0, KB even).
 size_t scale_code_words(int E, int N, int KB);
 // Writes the code of the L3 scales s [E][N][KB] to code (scale_code_words words) with the pair {b, b + 1}
-// that holds the most groups: b next to the commonest value. Returns the share of groups in the pair (the
-// rest are read raw) and b in *base. Synchronous: load time.
-double scale_code(const uint8_t* s, int E, int N, int KB, uint32_t* code, int* base, cudaStream_t st);
+// that holds the most groups: b next to the commonest value. Returns the share of groups in the pair, b in
+// *base and the count of the others, the raw groups. Synchronous: load time.
+double scale_code(const uint8_t* s, int E, int N, int KB, uint32_t* code, int* base, size_t* raw_groups,
+                  cudaStream_t st);
+// Copies s's raw groups to raw (32 bytes each), then rebuilds every scale from code, base and raw as the kernels do
+// and dies if one differs from s. Synchronous.
+void scale_raw(const uint8_t* s, int E, int N, int KB, const uint32_t* code, int base, uint8_t* raw,
+               size_t raw_groups, cudaStream_t st);
 
 // Weights of one layer on this rank. Routed experts are stacked by expert id ([E][rows][...], so
 // expert e is at e times the per-expert size), each matrix tiled by tile_fp4: w1, w3 [kInterTile][5120]
 // and w2 [5120][kInterTile]. The shared expert is FP8, tiled by tile_fp8, with its [N/32][K/32] scales.
-// c1, c3, c2: the 1-bit codes of s1, s3, s2 when made; the decode and prefill MoE kernels then read them
-// instead, for the same scale bytes (up takes c1 and c3 only together; k_moe_down_g, a prefill tuning, reads
-// the raw scales).
+// c1, c3, c2: the 1-bit codes of s1, s3, s2 when made (code_scales); the decode and prefill MoE kernels then read
+// them instead, for the same scale bytes (up takes c1 and c3 only together), and s1, s3, s2 may be null.
 struct MoeWeights {
   const uint8_t *w1, *s1, *w3, *s3, *w2, *s2;
   const uint8_t *sh_w1, *sh_s1, *sh_w3, *sh_s3, *sh_w2, *sh_s2;
@@ -269,6 +278,17 @@ struct MoeWeights {
   int experts = 0;  // decode requires the allocated stack depth, independent of bitmap capacity
   bool w2_pack288 = false;  // TP=8 routed w2 stored in native-288 2,304 B/tile packed layout
 };
+
+// Codes w's scales s1, s3 and s2 (L3 tiled, `experts` experts) into c1, c3 and c2, whose memory is one cudaMalloc
+// (mem). The kernels with a build for the code no longer read s1, s3 and s2.
+struct CodedScales {
+  void* mem = nullptr;
+  size_t code_bytes = 0, raw_bytes = 0;
+  double share[3] = {};  // w1's, w3's and w2's groups in the pair
+};
+CodedScales code_scales(MoeWeights& w, int experts, cudaStream_t st);
+// Dies if s, the scales a kernel without a build for the code is about to read, are gone.
+void need_scales(const uint8_t* s, const char* kernel);
 
 struct MoeCfg {
   int up = 0, down = 4;  // kernel variants (moe.cu); up 6..9 do the routed dot products on CUDA cores

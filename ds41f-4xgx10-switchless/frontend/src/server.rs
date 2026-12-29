@@ -13,7 +13,9 @@ use crate::encoding::{
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
-use crate::protocol::{DoneReason, Submit, FLAG_IMAGES, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED};
+use crate::protocol::{
+    DoneReason, Submit, FLAG_IMAGES, FLAG_IMAGES_SPARSE, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED, HELLO_CAP_SPARSE_IMAGES,
+};
 use crate::pyjson::truthy;
 use crate::session::{FinishedSession, SessionTable};
 use crate::tokenizer::{StreamDecoder, Tokenizer};
@@ -453,6 +455,21 @@ tensorfold:request_decode_seconds_count {}\n\
         completed.decode.as_secs_f64(),
         completed.count,
     );
+    // the memory guard: its level (0 normal, 1 warn, 2 protect, 3 drain, 4 critical), MemAvailable now,
+    // and the requests it refused, by the level that refused them; read without sampling the guard
+    let (level, refused) = app.pressure.current();
+    body.push_str(&format!("# TYPE tensorfold:memory_guard_level gauge\ntensorfold:memory_guard_level {}\n", level as u8));
+    if let Some((avail_mib, _)) = crate::pressure::read_meminfo_mib() {
+        body.push_str(&format!("# TYPE tensorfold:memory_available_mib gauge\ntensorfold:memory_available_mib {avail_mib}\n"));
+    }
+    body.push_str("# TYPE tensorfold:memory_guard_refused_total counter\n");
+    for level in [crate::pressure::PressureLevel::Protect, crate::pressure::PressureLevel::Drain, crate::pressure::PressureLevel::Critical] {
+        body.push_str(&format!(
+            "tensorfold:memory_guard_refused_total{{level=\"{}\"}} {}\n",
+            level.as_str(),
+            refused[level as usize]
+        ));
+    }
     // the context window from the engine's HELLO: absent while it is not connected, so a scraper
     // shows no value rather than a zero denominator
     if let Some(info) = app.engine.info() {
@@ -901,6 +918,109 @@ impl Usage {
     }
 }
 
+async fn encode_image_subset(
+    addr: &str,
+    records: &[Value],
+    max_rows: usize,
+    expected: Option<(&[u32], &[u64])>,
+) -> Result<crate::vision::Encoded, String> {
+    // Each URL fetch can take 20 s; allow a full 100-image request to finish encoding.
+    let timeout = Duration::from_secs(90 + 20 * records.len().saturating_sub(1) as u64);
+    let enc = crate::vision::encode(addr, records, timeout, max_rows).await?;
+    if let Some((want_rows, want_hashes)) = expected {
+        if enc.rows != want_rows || enc.hashes != want_hashes {
+            return Err("image encoding changed during sparse-prefix verification".into());
+        }
+    }
+    Ok(enc)
+}
+
+fn build_image_part(
+    starts: &[u32],
+    rows: &[u32],
+    hashes: &[u64],
+    skipped: usize,
+    suffix_enc: Option<crate::vision::Encoded>,
+    base_flags: u32,
+) -> (u32, Vec<u8>) {
+    if skipped > 0 {
+        let (lo, hi) = crate::vision::suffix_mask(skipped, rows.len());
+        let row_bytes = suffix_enc.as_ref().map_or(&[][..], |e| e.rows_bytes());
+        (
+            base_flags | FLAG_IMAGES | FLAG_IMAGES_SPARSE,
+            crate::vision::sparse_payload(starts, rows, hashes, lo, hi, row_bytes),
+        )
+    } else {
+        let enc = suffix_enc.expect("full image encode when skipped == 0");
+        (base_flags | FLAG_IMAGES, crate::vision::payload(starts, enc))
+    }
+}
+
+/// Held on `Gen` only until the first `Tokens` frame arrives on a sparse-image submit; dropped
+/// immediately once the engine accepts the prefix, or consumed at most once on `DoneReason::NeedImages`.
+struct SparseImageFallback {
+    app: Arc<App>,
+    vision_addr: String,
+    records: Vec<Value>,
+    starts: Vec<u32>,
+    rows: Vec<u32>,
+    hashes: Vec<u64>,
+    max_image_rows: usize,
+    base_flags: u32,
+    submit_template: Submit,
+}
+
+impl Drop for SparseImageFallback {
+    fn drop(&mut self) {
+        if self.submit_template.base_session_id != 0 {
+            let evicted = self.app.sessions.lock().unwrap().unpin_fork(self.submit_template.base_session_id);
+            for s in evicted {
+                self.app.engine.release(s);
+            }
+        }
+    }
+}
+
+impl SparseImageFallback {
+    async fn retry(
+        self,
+        prompt_ids: &[u32],
+        q: usize,
+    ) -> Result<(u64, mpsc::UnboundedReceiver<EngineEvent>), String> {
+        let first_need = self
+            .starts
+            .iter()
+            .zip(&self.rows)
+            .position(|(&st, &r)| (st as usize) + (r as usize) > q)
+            .unwrap_or(0);
+        let prefix_rows: usize = self.rows[..first_need].iter().map(|&r| r as usize).sum();
+        let rem_cap = self.max_image_rows.saturating_sub(prefix_rows);
+        let subset = &self.records[first_need..];
+        let enc = encode_image_subset(
+            &self.vision_addr,
+            subset,
+            rem_cap,
+            Some((&self.rows[first_need..], &self.hashes[first_need..])),
+        )
+        .await?;
+        let enc_ms = enc.ms;
+        let (flags, images) = build_image_part(&self.starts, &self.rows, &self.hashes, first_need, Some(enc), self.base_flags);
+        let mut submit = self.submit_template.clone();
+        submit.flags = flags;
+        submit.prefix_hint = q as u32;
+        submit.prompt = prompt_ids.to_vec();
+        submit.images = Some(images);
+        let (req_id, rx) = self.app.engine.submit(submit)?;
+        eprintln!(
+            "req {req_id} images: sparse fallback at q={q}, encoded {} of {} images in {:.0} ms",
+            subset.len(),
+            self.records.len(),
+            enc_ms
+        );
+        Ok((req_id, rx))
+    }
+}
+
 /// One request in flight on the engine: decodes, stops, guards and parses its token stream.
 pub(crate) struct Gen {
     pub(crate) telemetry: crate::telemetry::Trace,
@@ -915,6 +1035,11 @@ pub(crate) struct Gen {
     /// Vision: the prompt's image spans (empty for a text request) — what the session table matches a
     /// reuse on, and what `finish_session` records.
     spans: Vec<(u32, u32, u64)>,
+    img_fps: Vec<Option<[u8; 32]>>,
+    img_adaptive: bool,
+    img_max_rows: usize,
+    sparse_fallback: Option<SparseImageFallback>,
+    submitted: bool,
     rx: mpsc::UnboundedReceiver<EngineEvent>,
     stop_ids: Vec<u32>,
     stopper: StopMatcher,
@@ -959,6 +1084,9 @@ impl Gen {
             };
             match ev {
                 EngineEvent::Tokens(t, received) => {
+                    if self.sparse_fallback.is_some() {
+                        self.sparse_fallback = None;
+                    }
                     self.trace_frame += 1;
                     let out_before = out.len();
                     let in_tok_cnt = t.ids.len();
@@ -1072,10 +1200,31 @@ impl Gen {
                     }
                 }
                 EngineEvent::Done(d) => {
+                    if d.reason == DoneReason::NeedImages {
+                        if let Some(fb) = self.sparse_fallback.take() {
+                            self.submitted = false;
+                            match fb.retry(&self.prompt_ids, d.cached_tokens as usize).await {
+                                Ok((req_id, rx)) => {
+                                    self.req_id = req_id;
+                                    self.rx = rx;
+                                    self.submitted = true;
+                                    continue;
+                                }
+                                Err(e) => {
+                                    self.done = true;
+                                    if let Some(t) = &mut self.telemetry { t.end("error"); }
+                                    self.context.take();
+                                    self.app.sessions.lock().unwrap().unplan(self.session_id);
+                                    return Some(Err(e));
+                                }
+                            }
+                        }
+                    }
+                    self.sparse_fallback = None;
                     self.done = true;
                     // the engine is done with it: its tokens leave the in-flight context now
                     self.context.take();
-                    if d.reason == DoneReason::Error {
+                    if d.reason == DoneReason::Error || d.reason == DoneReason::NeedImages {
                         if let Some(t) = &mut self.telemetry { t.end("error"); }
                         self.app.sessions.lock().unwrap().abandon(self.session_id);
                         self.app.engine.release(self.session_id);
@@ -1219,6 +1368,9 @@ impl Gen {
             &self.app.tok,
         );
         finished.controls = self.prompt_controls.take();
+        finished.img_fps = std::mem::take(&mut self.img_fps);
+        finished.img_adaptive = self.img_adaptive;
+        finished.img_max_rows = self.img_max_rows;
         let evicted = sessions.finish_prepared(self.session_id, &mut finished);
         drop(sessions);
         drop(finished);
@@ -1236,6 +1388,11 @@ impl Drop for Gen {
     fn drop(&mut self) {
         if !self.done {
             if let Some(t) = &mut self.telemetry { t.end("cancelled"); }
+            if !self.submitted {
+                // Dropped while encoding a `NeedImages` fallback before re-submission.
+                self.app.sessions.lock().unwrap().unplan(self.session_id);
+                return;
+            }
             // The client went away mid-request. A cancelled session keeps what it processed, of
             // which what we received is a prefix: still good for the conversation's next turn.
             self.app.engine.cancel(self.req_id);
@@ -1260,6 +1417,10 @@ impl PlanGuard {
         for s in evicted {
             self.app.engine.release(s);
         }
+    }
+
+    fn disarm_transfer_fork_pin(mut self) {
+        self.active = false;
     }
 }
 
@@ -1385,6 +1546,11 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         context: Some(ContextShare::new(&app.context_tokens, plan.ids.len())),
         prompt_ids: plan.ids,
         spans: Vec::new(),
+        img_fps: Vec::new(),
+        img_adaptive: false,
+        img_max_rows: 0,
+        sparse_fallback: None,
+        submitted: true,
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
@@ -1420,28 +1586,74 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
 /// injected as before.
 async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine, received_at: Instant) -> Result<Gen, ApiError> {
     let bad = |msg: String| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+    let map_vision_err = |e: String| {
+        if crate::vision::is_request_error(&e) {
+            bad(e)
+        } else {
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e)
+        }
+    };
     let Some(addr) = app.cfg.vision_addr.clone() else {
         return Err(bad("image, audio and video input are not supported".into()));
     };
-    // Each URL fetch can take 20 s; allow a full 100-image request to finish encoding.
-    let image_timeout = Duration::from_secs(90 + 20 * p.images.len().saturating_sub(1) as u64);
-    let enc = crate::vision::encode(&addr, &p.images, image_timeout, app.cfg.max_image_rows).await.map_err(|e| {
-        if crate::vision::is_request_error(&e) { bad(e) } else { ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) }
-    })?;
+    let max_rows = app.cfg.max_image_rows;
+    let img_fps: Vec<Option<[u8; 32]>> = p.images.iter().map(crate::vision::inline_fingerprint).collect();
+    let allow_sparse = (info.caps & HELLO_CAP_SPARSE_IMAGES) != 0 && crate::vision::sparse_images_enabled();
+    let probe = if allow_sparse {
+        let app2 = app.clone();
+        let text = p.prompt.clone();
+        let fps = img_fps.clone();
+        tokio::task::spawn_blocking(move || app2.sessions.lock().unwrap().probe_image_prefix(&text, &app2.tok, &fps, max_rows))
+            .await
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()))?
+    } else {
+        None
+    };
+
+    let (rows, hashes, mut suffix_enc, mut skipped, mut adaptive, mut encoder_ms) = if let Some(hit) = probe {
+        let k = hit.rows.len();
+        let prefix_rows: usize = hit.rows.iter().map(|&r| r as usize).sum();
+        if prefix_rows > max_rows {
+            return Err(bad(crate::vision::too_many_rows_error(max_rows, prefix_rows)));
+        }
+        if k == p.images.len() {
+            (hit.rows, hit.hashes, None, k, hit.adaptive, 0.0)
+        } else {
+            let tail = &p.images[k..];
+            let rem_cap = max_rows - prefix_rows;
+            if rem_cap == 0 {
+                return Err(bad(crate::vision::too_many_rows_error(max_rows, prefix_rows + 1)));
+            }
+            let enc = encode_image_subset(&addr, tail, rem_cap, None).await.map_err(map_vision_err)?;
+            let ms = enc.ms;
+            let mut all_rows = hit.rows;
+            all_rows.extend_from_slice(&enc.rows);
+            let mut all_hashes = hit.hashes;
+            all_hashes.extend_from_slice(&enc.hashes);
+            let ad = hit.adaptive || crate::vision::is_adaptive_hash(&img_fps[k..], &enc.hashes);
+            (all_rows, all_hashes, Some(enc), k, ad, ms)
+        }
+    } else {
+        let enc = encode_image_subset(&addr, &p.images, max_rows, None).await.map_err(map_vision_err)?;
+        let (r, h, ms) = (enc.rows.clone(), enc.hashes.clone(), enc.ms);
+        let ad = crate::vision::is_adaptive_hash(&img_fps, &h);
+        (r, h, Some(enc), 0usize, ad, ms)
+    };
+
     let ids = {
         let (app2, ep) = (app.clone(), EncodedPrompt { text: p.prompt.clone(), special_spans: p.special_spans.clone() });
         tokio::task::spawn_blocking(move || app2.tok.encode_prompt(&ep, app2.cfg.tokenize_threads))
             .await
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()))?
     };
-    let (ids, starts) = crate::vision::expand(&ids, &enc.rows).map_err(bad)?;
-    let (n_images, n_rows, encoder_ms) = (enc.rows.len(), enc.rows.iter().sum::<u32>(), enc.ms);
+    let (ids, starts) = crate::vision::expand(&ids, &rows).map_err(bad)?;
+    let (n_images, n_rows) = (rows.len(), rows.iter().sum::<u32>());
     // the encoder has said what the images really take: hold that, not the estimate
     if let Some(held) = &p.rows_held {
         held.shrink_to(n_rows as usize);
     }
     let spans: Vec<(u32, u32, u64)> =
-        starts.iter().zip(&enc.rows).zip(&enc.hashes).map(|((&s, &r), &h)| (s, r, h)).collect();
+        starts.iter().zip(&rows).zip(&hashes).map(|((&s, &r), &h)| (s, r, h)).collect();
     let (plan, guard) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
@@ -1470,12 +1682,40 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         drop(guard);
         return Err(bad(format!("the prompt is {} tokens with its images; the context window is {ctx}", plan.ids.len())));
     }
+    // If a concurrent update shortened `plan.reused` below an omitted prefix span, encode the
+    // uncovered tail before submitting so the engine does not have to ask for it.
+    if skipped > 0 {
+        let first_uncovered = starts
+            .iter()
+            .zip(&rows)
+            .take(skipped)
+            .position(|(&st, &r)| (st as usize) + (r as usize) > plan.reused);
+        if let Some(from) = first_uncovered {
+            let prefix_rows: usize = rows[..from].iter().map(|&r| r as usize).sum();
+            let enc = encode_image_subset(
+                &addr,
+                &p.images[from..],
+                max_rows.saturating_sub(prefix_rows),
+                Some((&rows[from..], &hashes[from..])),
+            )
+            .await
+            .map_err(map_vision_err)?;
+            encoder_ms += enc.ms;
+            adaptive = adaptive || crate::vision::is_adaptive_hash(&img_fps[from..], &enc.hashes);
+            suffix_enc = Some(enc);
+            skipped = from;
+        }
+    }
     let max_new = (p.max_tokens as usize).min(ctx - plan.ids.len()) as u32;
     let mut stop_ids = p.stop_ids.clone();
     if !p.ignore_eos {
         stop_ids.push(info.eos_id);
     }
-    let submit = Submit {
+    let base_flags = FLAG_KEEP
+        | if p.seed.is_some() { FLAG_SEED } else { 0 }
+        | if p.logprobs { FLAG_LOGPROBS } else { 0 };
+    let (flags, images_part) = build_image_part(&starts, &rows, &hashes, skipped, suffix_enc, base_flags);
+    let submit_template = Submit {
         req_id: 0,
         session_id: plan.session_id,
         base_session_id: plan.base_session_id,
@@ -1484,29 +1724,41 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         top_p: p.top_p,
         top_k: p.top_k,
         max_new_tokens: max_new,
-        flags: FLAG_KEEP
-            | FLAG_IMAGES
-            | if p.seed.is_some() { FLAG_SEED } else { 0 }
-            | if p.logprobs { FLAG_LOGPROBS } else { 0 },
+        flags,
         n_top_logprobs: p.top_logprobs,
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
-        prompt: plan.ids.clone(),
-        images: Some(crate::vision::payload(&starts, enc)), // the encoder's buffer itself, not a copy
+        prompt: Vec::new(),
+        images: None,
         prediction: Vec::new(),
     };
+    let submit = Submit { prompt: plan.ids.clone(), images: Some(images_part), ..submit_template.clone() };
     let (req_id, rx) = match app.engine.submit(submit) {
-        Ok(x) => {
-            guard.disarm();
-            x
-        }
+        Ok(x) => x,
         Err(e) => {
             drop(guard);
             return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e));
         }
     };
+    let fallback = if skipped > 0 {
+        guard.disarm_transfer_fork_pin();
+        Some(SparseImageFallback {
+            app: app.clone(),
+            vision_addr: addr,
+            records: p.images.clone(),
+            starts,
+            rows,
+            hashes,
+            max_image_rows: max_rows,
+            base_flags,
+            submit_template,
+        })
+    } else {
+        guard.disarm();
+        None
+    };
     eprintln!(
-        "req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; prompt {} ids; plan: {}",
+        "req {req_id} images: {n_images} ({n_rows} rows, {skipped} skipped), encoder {encoder_ms:.0} ms; prompt {} ids; plan: {}",
         plan.ids.len(),
         plan.describe(p.prompt.len())
     );
@@ -1521,6 +1773,11 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         context: Some(ContextShare::new(&app.context_tokens, plan.ids.len())),
         prompt_ids: plan.ids,
         spans,
+        img_fps,
+        img_adaptive: adaptive,
+        img_max_rows: max_rows,
+        sparse_fallback: fallback,
+        submitted: true,
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
@@ -2687,5 +2944,242 @@ pub(crate) mod tests {
         server.abort();
         let text = String::from_utf8_lossy(&reply);
         assert!(text.starts_with("HTTP/1.1 408"), "expected 408, got {text:?}");
+    }
+
+    #[tokio::test]
+    async fn sparse_vision_skips_cached_images_and_recovers_on_need_images() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, UnixListener};
+
+        // Self-contained byte-level tokenizer with control tokens used by 1214 chat encoding.
+        let vocab: std::collections::HashMap<_, _> = crate::tokenizer::bytes_to_unicode()
+            .into_iter()
+            .enumerate()
+            .map(|(id, c)| (c.to_string(), id))
+            .collect();
+        let added = vec![
+            json!({"id": 0, "content": "<｜begin▁of▁sentence｜>", "special": true, "normalized": false}),
+            json!({"id": 1, "content": "<｜end▁of▁sentence｜>", "special": true, "normalized": false}),
+            json!({"id": 2, "content": "<｜User｜>", "special": true, "normalized": false}),
+            json!({"id": 3, "content": "<｜Assistant｜>", "special": true, "normalized": false}),
+            json!({"id": 4, "content": "<｜System｜>", "special": true, "normalized": false}),
+            json!({"id": 5, "content": "<think>", "special": true, "normalized": false}),
+            json!({"id": 6, "content": "</think>", "special": true, "normalized": false}),
+            json!({"id": crate::vision::IMAGE_TOKEN_ID, "content": crate::encoding::IMAGE_PLACEHOLDER, "special": true, "normalized": false}),
+        ];
+        let tok = Arc::new(
+            Tokenizer::from_json(
+                &json!({"model": {"type": "BPE", "vocab": vocab, "merges": []}, "added_tokens": added}).to_string(),
+            )
+            .unwrap(),
+        );
+
+        // Counting fake vision encoder: hashes each inline image using the exact sha256[:8] rule.
+        let enc_calls = Arc::new(AtomicUsize::new(0));
+        let enc_imgs = Arc::new(AtomicUsize::new(0));
+        let enc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let enc_addr = enc_listener.local_addr().unwrap().to_string();
+        let (ec, ei) = (enc_calls.clone(), enc_imgs.clone());
+        let enc_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = enc_listener.accept().await {
+                let mut n4 = [0u8; 4];
+                if s.read_exact(&mut n4).await.is_err() {
+                    continue;
+                }
+                let mut body = vec![0u8; u32::from_le_bytes(n4) as usize];
+                s.read_exact(&mut body).await.unwrap();
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                let recs = req["images"].as_array().unwrap();
+                ec.fetch_add(1, Ordering::SeqCst);
+                ei.fetch_add(recs.len(), Ordering::SeqCst);
+                let mut imgs_meta = Vec::new();
+                let mut total_rows = 0usize;
+                for r in recs {
+                    let fp = crate::vision::inline_fingerprint(r).unwrap();
+                    let h = u64::from_le_bytes(fp[..8].try_into().unwrap());
+                    imgs_meta.push(json!({"rows": 4u32, "hash": h}));
+                    total_rows += 4;
+                }
+                let hdr = json!({"ok": true, "images": imgs_meta}).to_string().into_bytes();
+                let rows_len = total_rows * crate::vision::IMAGE_DIM * 2;
+                s.write_all(&(hdr.len() as u32).to_le_bytes()).await.unwrap();
+                s.write_all(&hdr).await.unwrap();
+                s.write_all(&(rows_len as u64).to_le_bytes()).await.unwrap();
+                s.write_all(&vec![0x11u8; rows_len]).await.unwrap();
+            }
+        });
+
+        // Controllable mock engine supporting sparse images + forced session eviction.
+        let sock = std::env::temp_dir().join(format!("dsfront-sparse-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let ulistener = UnixListener::bind(&sock).unwrap();
+        let evict_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let submits_seen = Arc::new(Mutex::new(Vec::<(u32, usize)>::new()));
+        let (ev_flag, subs_log) = (evict_next.clone(), submits_seen.clone());
+        let eng_task = tokio::spawn(async move {
+            let (stream, _) = ulistener.accept().await.unwrap();
+            let (mut rd, mut wr) = stream.into_split();
+            let hello = crate::protocol::Frame::HelloEngine(crate::protocol::HelloEngine {
+                version: crate::protocol::VERSION,
+                max_context: 4096,
+                vocab_size: 200_000,
+                eos_id: 1,
+                max_sessions: 16,
+                name: "test-sparse".into(),
+                caps: HELLO_CAP_SPARSE_IMAGES,
+            });
+            wr.write_all(&hello.encode()).await.unwrap();
+            let mut engine_sessions: std::collections::HashMap<u64, Vec<u32>> = std::collections::HashMap::new();
+            while let Ok(Some((ty, res, payload))) = crate::protocol::read_frame(&mut rd).await {
+                let frame = crate::protocol::Frame::decode_with_reserved(ty, res, &payload, |_| 0).unwrap();
+                match frame {
+                    crate::protocol::Frame::Hello { .. } => {}
+                    crate::protocol::Frame::Release { session_id } => {
+                        engine_sessions.remove(&session_id);
+                    }
+                    crate::protocol::Frame::Submit(s) => {
+                        if ev_flag.swap(false, Ordering::SeqCst) {
+                            engine_sessions.clear();
+                        }
+                        subs_log.lock().unwrap().push((s.flags, s.images.as_ref().map_or(0, Vec::len)));
+                        let spans = s.image_spans().unwrap();
+                        let cached = engine_sessions
+                            .get(&s.session_id)
+                            .or_else(|| engine_sessions.get(&s.base_session_id))
+                            .map_or(0, |h| h.iter().zip(&s.prompt).take_while(|(a, b)| a == b).count())
+                            .min(s.prompt.len() - 1);
+                        if s.flags & FLAG_IMAGES_SPARSE != 0 {
+                            let part = s.images.as_ref().unwrap();
+                            let off = 4 + 16 * spans.len();
+                            let lo = u64::from_le_bytes(part[off..off + 8].try_into().unwrap());
+                            let hi = u64::from_le_bytes(part[off + 8..off + 16].try_into().unwrap());
+                            let missing = spans.iter().enumerate().any(|(i, &(st, r, _))| {
+                                let present = if i < 64 { (lo >> i) & 1 != 0 } else { (hi >> (i - 64)) & 1 != 0 };
+                                (st as usize) + (r as usize) > cached && !present
+                            });
+                            if missing {
+                                let d = crate::protocol::Done {
+                                    req_id: s.req_id,
+                                    reason: DoneReason::NeedImages,
+                                    prompt_tokens: s.prompt.len() as u32,
+                                    cached_tokens: cached as u32,
+                                    completion_tokens: 0,
+                                    queue_us: 0,
+                                    prefill_us: 0,
+                                    decode_us: 0,
+                                    stats: None,
+                                    error: String::new(),
+                                };
+                                wr.write_all(&crate::protocol::Frame::Done(d).encode()).await.unwrap();
+                                continue;
+                            }
+                        }
+                        let mut hist = s.prompt.clone();
+                        hist.push(b'O' as u32);
+                        engine_sessions.insert(s.session_id, hist);
+                        let tok_frame = crate::protocol::Frame::Tokens(crate::protocol::Tokens {
+                            req_id: s.req_id,
+                            ids: vec![b'O' as u32, b'K' as u32, 1],
+                            logprobs: None,
+                            top: None,
+                        });
+                        wr.write_all(&tok_frame.encode()).await.unwrap();
+                        let done_frame = crate::protocol::Frame::Done(crate::protocol::Done {
+                            req_id: s.req_id,
+                            reason: DoneReason::Stop,
+                            prompt_tokens: s.prompt.len() as u32,
+                            cached_tokens: cached as u32,
+                            completion_tokens: 3,
+                            queue_us: 0,
+                            prefill_us: 100,
+                            decode_us: 100,
+                            stats: None,
+                            error: String::new(),
+                        });
+                        wr.write_all(&done_frame.encode()).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let client = EngineClient::start(sock.clone());
+        let info = client.wait_connected(Duration::from_secs(3)).await.unwrap();
+        assert_eq!(info.caps, HELLO_CAP_SPARSE_IMAGES);
+        let mut scfg = cfg();
+        scfg.vision_addr = Some(enc_addr);
+        scfg.encoding = Encoding::V41_1214;
+        let app = Arc::new(App::new(scfg, tok, client));
+
+        let img_a = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,QUFBQQ=="}});
+        let img_b = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,QkJCQg=="}});
+        let img_c = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,Q0NDQw=="}});
+        let long_intro = "describe these screenshots carefully. ".repeat(4);
+
+        let run_turn = |msgs: Value| {
+            let app = app.clone();
+            async move {
+                let req = json!({"model": "test", "messages": msgs, "max_tokens": 8, "temperature": 0});
+                let mut p = prepare(&app.cfg, &req).unwrap();
+                hold_image_rows_or(&app.cfg, &app.image_rows, &mut p).unwrap_or_else(|e| panic!("{}", e.message));
+                let pass = app.gate.enter(&app.engine).await.unwrap();
+                let mut gen = start(&app, &p, pass, Instant::now()).await.unwrap_or_else(|e| panic!("{}", e.message));
+                let (_deltas, end) = collect(&mut gen).await.unwrap_or_else(|e| panic!("{}", e.message));
+                end
+            }
+        };
+
+        // Turn 1 (cold): 2 images -> encoder called once with 2 images, full FLAG_IMAGES
+        let m1 = json!([{"role": "user", "content": [{"type": "text", "text": long_intro}, img_a, img_b]}]);
+        let e1 = run_turn(m1.clone()).await;
+        assert_eq!((enc_calls.load(Ordering::SeqCst), enc_imgs.load(Ordering::SeqCst)), (1, 2));
+        assert_eq!(e1.usage.cached, 0);
+
+        // Turn 2 (warm, same 2 images): ZERO encoder calls, sparse submit with 0 BF16 bytes!
+        let m2 = json!([
+            {"role": "user", "content": [{"type": "text", "text": long_intro}, img_a, img_b]},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "follow up without new images"}
+        ]);
+        let e2 = run_turn(m2.clone()).await;
+        assert_eq!((enc_calls.load(Ordering::SeqCst), enc_imgs.load(Ordering::SeqCst)), (1, 2), "warm turn must make 0 encoder calls");
+        assert!(e2.usage.cached > 0);
+        {
+            let subs = submits_seen.lock().unwrap();
+            assert_eq!(subs[1].0 & FLAG_IMAGES_SPARSE, FLAG_IMAGES_SPARSE);
+            assert_eq!(subs[1].1, 4 + 16 * 2 + 16, "0 BF16 bytes over engine socket");
+        }
+
+        // Turn 3 (+1 new image): encoder called with ONLY 1 new image!
+        let m3 = json!([
+            {"role": "user", "content": [{"type": "text", "text": long_intro}, img_a, img_b]},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "follow up without new images"},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": [{"type": "text", "text": "and this one"}, img_c]}
+        ]);
+        let e3 = run_turn(m3).await;
+        assert_eq!((enc_calls.load(Ordering::SeqCst), enc_imgs.load(Ordering::SeqCst)), (2, 3), "only the 1 new image should be encoded");
+        assert!(e3.usage.cached > 0);
+
+        // Turn 4 (forced engine eviction): sparse submit hits DoneReason::NeedImages -> seamless fallback encodes all 3 images!
+        evict_next.store(true, Ordering::SeqCst);
+        let m4 = json!([
+            {"role": "user", "content": [{"type": "text", "text": long_intro}, img_a, img_b]},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "follow up without new images"},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": [{"type": "text", "text": "and this one"}, img_c]},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "after engine eviction"}
+        ]);
+        let e4 = run_turn(m4).await;
+        assert_eq!(e4.usage.cached, 0, "evicted session fell back to cold prefill seamlessly");
+        assert_eq!((enc_calls.load(Ordering::SeqCst), enc_imgs.load(Ordering::SeqCst)), (3, 6), "fallback encoded all 3 omitted images");
+
+        enc_task.abort();
+        eng_task.abort();
+        let _ = std::fs::remove_file(&sock);
     }
 }

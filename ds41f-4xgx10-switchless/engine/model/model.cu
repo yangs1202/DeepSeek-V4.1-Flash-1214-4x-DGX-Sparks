@@ -11,6 +11,7 @@
 #include <sched.h>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "attn/launch.h"
@@ -296,13 +297,24 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   for (int L : {2, 8, 14, 20}) {
     KvSrc& k = kvs0[kv_slot(L)];
     k.cap = opt.kv_pool ? kKvGuard / ratio_of(L) : unit_ctx / ratio_of(L) + 64;
-    k.ckv = dalloc<uint8_t>(kv_units * k.ckv_stride());
-    k.csc = dalloc<uint8_t>(kv_units * k.csc_stride());
-    k.ik = dalloc<uint8_t>(kv_units * k.ik_stride());
-    k.iksc = dalloc<uint8_t>(kv_units * k.iksc_stride());
+    k.step = opt.kv_pool ? k.cap : LiveKv::step(k.cap);
+    if (opt.kv_pool) {
+      k.ckv = dalloc<uint8_t>(kv_units * k.ckv_stride());
+      k.csc = dalloc<uint8_t>(kv_units * k.csc_stride());
+      k.ik = dalloc<uint8_t>(kv_units * k.ik_stride());
+      k.iksc = dalloc<uint8_t>(kv_units * k.iksc_stride());
+    } else {  // addresses only: the memory follows the sessions (kv_ensure)
+      if (!live) live = std::make_unique<LiveKv>();
+      k.ckv = live->plane(256, ratio_of(L), k.step, nunits);
+      k.csc = live->plane(32, ratio_of(L), k.step, nunits);
+      k.ik = live->plane(64, ratio_of(L), k.step, nunits);
+      k.iksc = live->plane(4, ratio_of(L), k.step, nunits);
+    }
     k.carry_kv = dalloc<float>(nunits * KvSrc::kCarryStride);
     k.carry_sc = dalloc<float>(nunits * KvSrc::kCarryStride);
   }
+  if (live)
+    for (int s = 0; s < nslots; ++s) live->slot(s, unit_of[s], slot_ctx_[s]);
   if (rank == 0 && nunits != nslots)
     std::printf("model: %d session slots, %d of %d positions and %d of %d (%d units)\n", nslots, nbig, opt.max_ctx,
                 nslots - nbig, unit_ctx, nunits);
@@ -330,9 +342,10 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
     route_f = fopen(rd, "wb");
     if (!route_f) die("model: DSGB10_ROUTE_DUMP %s", rd);
   }
-  rope_plain = dalloc<float2>((size_t)opt.max_ctx * 32);
+  // the draft module's too, which looks up to 8 positions past the context (bind_spec)
+  rope_plain = dalloc<float2>((size_t)(opt.max_ctx + 8) * 32);
   rope_yarn = dalloc<float2>((size_t)opt.max_ctx * 32);
-  attn::rope_table_build(rope_plain, opt.max_ctx, false, st);
+  attn::rope_table_build(rope_plain, opt.max_ctx + 8, false, st);
   attn::rope_table_build(rope_yarn, opt.max_ctx, true, st);
   kstride = std::max(opt.max_ctx, kPoolBlocks * 8);
   kstride = (kstride + attn::kScoreAlign - 1) / attn::kScoreAlign * attn::kScoreAlign;
@@ -455,6 +468,8 @@ void Model::Impl::inject(Sink* sink, int L, const char* name, int pos0, int R, v
 // ---- weights ----------------------------------------------------------------------------------
 
 void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
+  file = &wf;
+  if (wide_gq() & 16) die("DSGB10_WIDE_EXACT_GQ=%d: bit 16 reads the experts' scales, which go once they are coded", wide_gq());
   ch = ring.dev();
   auto need = [&](const std::string& n, dsw::DType t, std::initializer_list<int64_t> shape) -> uint8_t* {
     const dsw::DeviceTensor& d = wf[n];
@@ -509,7 +524,7 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
   }
   float* hc_local = nullptr;
   double code_share = 0;  // the experts' scale codes: the share of 32-scale groups coded, summed over layers
-  size_t code_bytes = 0;
+  size_t code_bytes = 0, raw_bytes = 0;
   for (int L = opt.first_layer; L < opt.n_layers; ++L) {
     LayerW& w = lw[L];
     const std::string p = "layers." + std::to_string(L) + ".";
@@ -638,19 +653,12 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       }
       m.w1 = w1, m.s1 = s1, m.w3 = w3, m.s3 = s3, m.w2 = w2, m.s2 = s2;
       m.w2_pack288 = pack288;
-      // the scales' 1-bit codes (dsk::scale_code), which the decode and prefill MoE kernels read; the codes'
-      // raw groups read the scales themselves, which stay
-      const size_t n13 = dsk::scale_code_words(kExperts, kInterTile, kDim / 32);
-      const size_t n2 = dsk::scale_code_words(kExperts, kDim, kInterTile / 32);
-      uint32_t* code = dalloc<uint32_t>(2 * n13 + n2);
-      int b1, b3, b2;
-      code_share += dsk::scale_code(s1, kExperts, kInterTile, kDim / 32, code, &b1, st) / 3;  // as many groups each
-      code_share += dsk::scale_code(s3, kExperts, kInterTile, kDim / 32, code + n13, &b3, st) / 3;
-      code_share += dsk::scale_code(s2, kExperts, kDim, kInterTile / 32, code + 2 * n13, &b2, st) / 3;
-      m.c1 = {code, (uint32_t)b1 * 0x01010101u};
-      m.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
-      m.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
-      code_bytes += (2 * n13 + n2) * 4;
+      // The kernels read the scales from their 1-bit codes, and the few groups the codes leave out from beside them.
+      // The scales themselves go with their weight group (weight_group), below.
+      const dsk::CodedScales cs = dsk::code_scales(m, kExperts, st);
+      m.s1 = m.s3 = m.s2 = nullptr;
+      code_share += (cs.share[0] + cs.share[1] + cs.share[2]) / 3;  // as many groups each
+      code_bytes += cs.code_bytes, raw_bytes += cs.raw_bytes;
       f8("ffn.shared_experts.w1", kInterTile, kDim, &m.sh_w1, &m.sh_s1);
       f8("ffn.shared_experts.w3", kInterTile, kDim, &m.sh_w3, &m.sh_s3);
       f8("ffn.shared_experts.w2", kDim, kInterTile, &m.sh_w2, &m.sh_s2);
@@ -693,14 +701,17 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
   scratch = nullptr;
   scratch_bytes = 0;
   if (hc_local) CUDA_CHECK(cudaFree(hc_local));
+  const uint64_t freed = wf.drop(1);
   if (opt.n_layers > opt.first_layer)
-    std::printf("moe: the experts' scale codes, %.1f MiB: %.2f %% of their 32-scale groups coded\n", code_bytes / 1048576.0,
-                100 * code_share / (opt.n_layers - opt.first_layer));
+    std::printf("moe: the experts' scales as codes, %.1f MiB: %.2f %% of their 32-scale groups coded, the others' %.1f MiB "
+                "beside them; %.2f GiB freed (the scales, the router's and mHC's slices)\n",
+                code_bytes / 1048576.0, 100 * code_share / (opt.n_layers - opt.first_layer), raw_bytes / 1048576.0,
+                freed / 1073741824.0);
   bound = true;
 }
 
-// The head's coding: made beside the head, decoded and compared with it in full, then copied over it (the
-// weight file's arena cannot give back the rest of the slot). Every reader moves at once: the head GEMVs
+// The head's coding: made beside the head, decoded and compared with it in full, then takes its place:
+// the raw head goes with its weight group, or, loaded without groups, is copied over. Every reader moves at once: the head GEMVs
 // here and in prefill.cu by head_coded, DSpark's bf16 head by spec_head_coded (its FP8 copy, made in bind_spec, is
 // not touched). No step graph may hold the raw head's GEMV yet.
 size_t Model::Impl::code_head(int* raw_tiles) {
@@ -714,11 +725,17 @@ size_t Model::Impl::code_head(int* raw_tiles) {
     die("model: the coded head decodes wrong in %llu places", (unsigned long long)bad);
   if (raw_tiles) *raw_tiles = raw;
   if (bytes < (size_t)kVocabPart * kDim * 2) {
-    CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(head), x, bytes, cudaMemcpyDeviceToDevice, st));
     head_coded = true;
+    if ((*file)["head.weight"].group) {
+      sync();
+      head = std::exchange(x, nullptr);
+      file->drop(4);
+    } else {
+      CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(head), x, bytes, cudaMemcpyDeviceToDevice, st));
+    }
   }
   sync();
-  CUDA_CHECK(cudaFree(x));
+  if (x) CUDA_CHECK(cudaFree(x));
   if (head_coded && spec) spec_head_coded();
   return head_coded ? bytes : 0;
 }
@@ -1299,6 +1316,7 @@ uint64_t Model::Impl::launch(int R, int pos0, const int32_t* tokens, const Sampl
     die("model: bad step R=%d pos0=%d", R, pos0);
   if (opt.first_layer > 0 && !(flags & kFlagInject) && (flags & (kFlagDump | kFlagLogits)))
     die("model: starting at layer %d needs golden injection", opt.first_layer);
+  kv_ensure_step(cur_slot, pos0);
   bool device_tokens = false;
   for (int r = 0; r < R; ++r) device_tokens |= tokens[r] < 0;
   if (device_tokens && (flags & ~kFlagProfile)) die("model: golden checks need the step's tokens");
@@ -1349,6 +1367,7 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
     pos_last = std::max(pos_last, b.pos[r]);
   }
   if (device_tokens && (b.flags & ~kFlagProfile)) die("model: golden checks need the batch step's tokens");
+  for (int r = 0; r < R; ++r) kv_ensure_step(b.slot[r], b.pos[r]);
   const uint64_t n = n_steps;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);  // its StepIn slot has been read
   ops::StepIn& in = in_h[n % ops::kInSlots];
@@ -1958,6 +1977,21 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
 Model::Model(int rank, const Options& opt) : d_(std::make_unique<Impl>(rank, opt)) {}
 Model::~Model() = default;
 void Model::bind(dsw::WeightFile& wf, comm::Ring& ring) { d_->bind(wf, ring); }
+
+int Model::weight_group(const std::string& name) {
+  if (name == "head.weight") return 4;
+  int L = -1, at = 0;
+  if (std::sscanf(name.c_str(), "layers.%d.%n", &L, &at) != 1 || !at) return 0;
+  const std::string n = name.substr(at);
+  if ((n.starts_with("ffn.experts.") && n.ends_with(".scale")) || n == "ffn.gate.weight" || n == "hc_attn_fn" ||
+      n == "hc_ffn_fn")
+    return 1;
+  for (const char* t : {"attn.wq_a.", "attn.wkv.", "attn.wo_b."})
+    if (n.starts_with(t)) return 2;
+  for (const char* t : {"attn.wq_b.", "attn.wo_a."})
+    if (L < 20 && n.starts_with(t)) return 3;
+  return 0;
+}
 void Model::bind_ring2(comm::Ring& ring) { d_->ch2 = ring.dev(), d_->has_ch2 = true; }
 size_t Model::code_head(int* raw_tiles) { return d_->code_head(raw_tiles); }
 void Model::use_slot(int s) { d_->use_slot(s); }
@@ -2208,7 +2242,7 @@ bool pf_woa_fp8() {
 
 int pf_scratch() {
   static const int m = [] {
-    const int v = parse_strict_int_env("DSGB10_PF_SCRATCH", 0);
+    const int v = parse_strict_int_env("DSGB10_PF_SCRATCH", 1);
     if (v != 0 && v != 1) die("DSGB10_PF_SCRATCH=%d: expected 0 or 1", v);
     return v;
   }();

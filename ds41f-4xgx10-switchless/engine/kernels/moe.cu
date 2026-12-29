@@ -21,6 +21,7 @@
 #include <cmath>
 #include <mutex>
 #include <type_traits>
+#include <vector>
 
 namespace dsk {
 
@@ -283,32 +284,34 @@ __device__ __forceinline__ void mma8h(float c[4], const uint2 (&a)[2], const uin
 }
 
 // The 1-bit scale code (dsk.h, ScaleCode; made by scale_code below), read by the decode kernels' CS builds.
-// moe_up: a warp's raw flags of steps p0 .. p0 + 31 (bit 0: step p0) from its tile's code block blk.
-__device__ __forceinline__ uint32_t code_flags_up(const uint32_t* blk, int p0) {
+static_assert(kP1 > kCodePacked && (kP1 + 31) / 32 == 3 && kB13 == kP1 + 4 && kP2 <= kCodePacked);
+constexpr uint32_t kFlags2 = (1u << kP2) - 1u;  // w2's flag words: the flags, above them the tile's first raw group
+// moe_up: a warp's raw flags of steps p0 .. p0 + 31 (bit 0: step p0) from its tile's code block blk; rk: the index in
+// ScaleCode::raw of its first raw group from p0 on.
+__device__ __forceinline__ uint32_t code_flags_up(const uint32_t* blk, int p0, uint32_t& rk) {
   const uint4 f = __ldg(reinterpret_cast<const uint4*>(blk + kP1));
   const int f0 = p0 >> 5;
-  return __funnelshift_r(f0 == 0 ? f.x : f0 == 1 ? f.y : f.z, f0 == 0 ? f.y : f0 == 1 ? f.z : f.w, p0 & 31);
+  const uint32_t lo = f0 == 0 ? f.x : f0 == 1 ? f.y : f.z;
+  rk = f.w + (f0 > 0 ? __popc(f.x) : 0) + (f0 > 1 ? __popc(f.y) : 0) + __popc(lo & ((1u << (p0 & 31)) - 1u));
+  return __funnelshift_r(lo, f0 == 0 ? f.y : f0 == 1 ? f.z : 0u, p0 & 31);
 }
 // moe_down, a routed unit's scale loads beside its weights: x its code words (lane p: step p's; lanes past
-// kP2 - 1: the last step's), and with raw flags f, y: raw group lane / 8 of the unit's (its lowest flags dropped), word
-// lane % 8, from sr, the tile's raw scales.
-__device__ __forceinline__ void code_load_down(const uint32_t* blk, const uint8_t* sr, uint32_t f, int lane,
+// kP2 - 1: the last step's), and if its flag word fw has raw flags, y: the unit's raw group lane / 8, word lane % 8.
+__device__ __forceinline__ void code_load_down(const uint32_t* blk, const uint8_t* raw, uint32_t fw, int lane,
                                                uint32_t& x, uint32_t& y) {
   x = ldg_stream32(blk + min(lane, kP2 - 1));
-  if (f) {
+  if (const int n = __popc(fw & kFlags2)) {
     const int r = lane >> 3;
-    if (r > 0) f &= f - 1;
-    if (r > 1) f &= f - 1;
-    if (r > 2) f &= f - 1;
-    if (f) y = ldg_stream32(sr + (__ffs(f) - 1) * 32 + (lane & 7) * 4);
+    if (r < n) y = ldg_stream32(raw + (size_t)((fw >> kP2) + r) * 32 + (lane & 7) * 4);
   }
 }
 // moe_down: step(p, scale word) over a routed unit's kP2 steps, each word rebuilt from its code word or,
-// flagged in fi, its raw group: from y (the unit's first four) or loaded from sr (beyond). fi is
+// flagged in its flag word fw, its raw group: from y (the unit's first four) or loaded from raw (beyond). fw is
 // warp-uniform: most units take the first branch.
 template <class F>
-__device__ __forceinline__ void code_steps_down(uint32_t fi, uint32_t x, uint32_t y, int g, uint32_t base4,
-                                                const uint8_t* sr, F&& step) {
+__device__ __forceinline__ void code_steps_down(uint32_t fw, uint32_t x, uint32_t y, int g, uint32_t base4,
+                                                const uint8_t* raw, F&& step) {
+  const uint32_t fi = fw & kFlags2;
   if (fi == 0) {
 #pragma unroll
     for (int p = 0; p < kP2; ++p) step(p, ((__shfl_sync(~0u, x, p) >> g) & 0x01010101u) + base4);
@@ -318,7 +321,8 @@ __device__ __forceinline__ void code_steps_down(uint32_t fi, uint32_t x, uint32_
       const int r = __popc(fi & ((1u << p) - 1u));  // the unit's raw group r, if flagged
       const uint32_t cx = __shfl_sync(~0u, x, p), cy = __shfl_sync(~0u, y, (r & 3) * 8 + g);
       uint32_t sc = ((cx >> g) & 0x01010101u) + base4;
-      if (fi >> p & 1u) sc = r < 4 ? cy : __ldg(reinterpret_cast<const uint32_t*>(sr + p * 32 + g * 4));
+      if (fi >> p & 1u)
+        sc = r < 4 ? cy : __ldg(reinterpret_cast<const uint32_t*>(raw + (size_t)((fw >> kP2) + r) * 32 + g * 4));
       step(p, sc);
     }
   }
@@ -543,20 +547,22 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
           }
       };
       if constexpr (CS) {
-        // The 1-bit scale code: a step's group comes from its code word (scale_code) or, flagged raw, from sr4
-        // as above, into today's MMAs in today's order. A tile's flags follow its kP1 code words; fl holds this
-        // warp's steps p0 .. p1 - 1 as bits 0 ... The first two load groups go out before the flags are in,
+        // The 1-bit scale code: a step's group comes from its code word (scale_code) or, flagged raw, from the raw
+        // groups (rw, at rk, in step order), into today's MMAs in today's order. A tile's flags follow its kP1 code
+        // words; fl holds this warp's steps p0 .. p1 - 1 as bits 0 ... The first two load groups go out before the
+        // flags are in,
         // every step taking its code word, and fetch their raw groups once the flags arrive (warp-uniform,
         // once a task); later loads take the group the flags name, so the loop has no branch.
         const uint32_t* cw[NT];
-        uint32_t fl[NT], b4[NT];
+        uint32_t fl[NT], b4[NT], rk[NT];  // rk: the raw group the next flagged step takes
+        const uint8_t* rw[NT];
 #pragma unroll
         for (int i = 0; i < NT; ++i) {
           const int ti = wi_n * NT + i, tile = 2 * jb + (ti & 1);
           const ScaleCode& k = ti < 2 ? a.w.c1 : a.w.c3;
           cw[i] = k.code + ((size_t)e * kT13 + tile) * kB13;
-          b4[i] = k.base4;
-          fl[i] = code_flags_up(cw[i], p0);
+          b4[i] = k.base4, rw[i] = k.raw + g * 4;
+          fl[i] = code_flags_up(cw[i], p0, rk[i]);
         }
         // steps p .. p + KU - 1 with the flags f: the weights first, then each step's code word or raw group
         auto load4c = [&](uint4 (&b)[KU][NT], uint32_t (&s)[KU][NT], int p, const uint32_t (&f)[NT]) {
@@ -569,8 +575,11 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
           for (int q = 0; q < KU; ++q)
             if (p + q < p1)
 #pragma unroll
-              for (int i = 0; i < NT; ++i)
-                s[q][i] = ldg_stream32_sel(f[i] >> (p - p0), 1u << q, sr4[i] + (p + q) * 32, cw[i] + p + q);
+              for (int i = 0; i < NT; ++i) {
+                const uint32_t on = f[i] >> (p + q - p0) & 1u;
+                s[q][i] = ldg_stream32_sel(on, 1u, rw[i] + (size_t)rk[i] * 32, cw[i] + p + q);
+                rk[i] += on;
+              }
         };
         auto comp4c = [&](const uint4 (&b)[KU][NT], const uint32_t (&s)[KU][NT], int p) {
 #pragma unroll
@@ -599,7 +608,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
 #pragma unroll
             for (int q = 0; q < 2 * KU; ++q)
               if (p0 + q < p1 && (fl[i] >> q & 1u)) {
-                const uint32_t v = ldg_stream32(sr4[i] + (p0 + q) * 32);
+                const uint32_t v = ldg_stream32(rw[i] + (size_t)rk[i]++ * 32);
                 if (q < KU) sa[q][i] = v;
                 else sb[q - KU][i] = v;
               }
@@ -841,14 +850,15 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
       };
       if constexpr (CS) {  // k_moe_up's
         const uint32_t* cw[NT];
-        uint32_t fl[NT], b4[NT];
+        uint32_t fl[NT], b4[NT], rk[NT];  // rk: the raw group the next flagged step takes
+        const uint8_t* rw[NT];
 #pragma unroll
         for (int i = 0; i < NT; ++i) {
           const int ti = wi_n * NT + i, tile = 2 * jb + (ti & 1);
           const ScaleCode& k = ti < 2 ? a.w.c1 : a.w.c3;
           cw[i] = k.code + ((size_t)e * kT13 + tile) * kB13;
-          b4[i] = k.base4;
-          fl[i] = code_flags_up(cw[i], p0);
+          b4[i] = k.base4, rw[i] = k.raw + g * 4;
+          fl[i] = code_flags_up(cw[i], p0, rk[i]);
         }
         auto load4c = [&](uint4 (&b)[KU][NT], uint32_t (&s)[KU][NT], int p, const uint32_t (&f)[NT]) {
 #pragma unroll
@@ -860,8 +870,11 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
           for (int q = 0; q < KU; ++q)
             if (p + q < p1)
 #pragma unroll
-              for (int i = 0; i < NT; ++i)
-                s[q][i] = ldg_stream32_sel(f[i] >> (p - p0), 1u << q, sr4[i] + (p + q) * 32, cw[i] + p + q);
+              for (int i = 0; i < NT; ++i) {
+                const uint32_t on = f[i] >> (p + q - p0) & 1u;
+                s[q][i] = ldg_stream32_sel(on, 1u, rw[i] + (size_t)rk[i] * 32, cw[i] + p + q);
+                rk[i] += on;
+              }
         };
         auto comp4c = [&](const uint4 (&b)[KU][NT], const uint32_t (&s)[KU][NT], int p) {
 #pragma unroll
@@ -890,7 +903,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
 #pragma unroll
             for (int q = 0; q < 2 * KU; ++q)
               if (p0 + q < p1 && (fl[i] >> q & 1u)) {
-                const uint32_t v = ldg_stream32(sr4[i] + (p0 + q) * 32);
+                const uint32_t v = ldg_stream32(rw[i] + (size_t)rk[i]++ * 32);
                 if (q < KU) sa[q][i] = v;
                 else sb[q - KU][i] = v;
               }
@@ -986,8 +999,7 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
       const int u = q / R, tile = tile0 + q % R;
       const size_t e = U.id[u];
       load_routed_w2(b, a.w, e, tile, lane);
-      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32), sfl[q], lane,
-                     x, y);
+      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.c2.raw, sfl[q], lane, x, y);
     } else {
       const int qq = q - nr, tile = tile0 + qq / 2, nt = 2 * tile + (qq & 1);
       const uint8_t* w = a.w.sh_w2 + (size_t)nt * 8 * kInter + g * 64 + 16 * t;
@@ -1005,8 +1017,7 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
       col = 16 * (q % R);
       const uint8_t* arow = a.hq + ((size_t)u * kMaxRows + (live ? g : 0)) * kInter + 8 * t;
       const uint8_t* srow = a.hs + ((size_t)u * kMaxRows + (live ? g : 0)) * kJB;
-      code_steps_down(sfl[q], x, y, g, a.w.c2.base4,
-                      a.w.s2 + (size_t)U.id[u] * kS2 + (size_t)(tile0 + q % R) * (kP2 * 32), [&](int p, uint32_t sc) {
+      code_steps_down(sfl[q], x, y, g, a.w.c2.base4, a.w.c2.raw, [&](int p, uint32_t sc) {
                         uint2 av[2];
                         uint32_t sfa[2];
                         act_frag(av, sfa, arow, srow, p, live, odd);
@@ -1226,8 +1237,7 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
       const int u = q / R, tile = tile0 + q % R;
       const size_t e = U.id[u];
       load_routed_w2(b, a.w, e, tile, lane);
-      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32), sfl[q], lane,
-                     x, y);
+      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.c2.raw, sfl[q], lane, x, y);
     } else {
       const int qq = q - nr, tile = tile0 + qq / 2, nt = 2 * tile + (qq & 1);
       const uint8_t* w = a.w.sh_w2 + (size_t)nt * 8 * kInter + g * 64 + 16 * t;
@@ -1245,8 +1255,7 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
     const uint8_t* arow2 = base + (size_t)(live2 ? g + 8 : 0) * kInter;
     const uint8_t* srowm = a.hs + ((size_t)slot * RB + (odd ? (live2 ? g + 8 : 0) : (live ? g : 0))) * kJB;
     if (!sh) {
-      code_steps_down(sfl[q], x, y, g, a.w.c2.base4,
-                      a.w.s2 + (size_t)U.id[q / R] * kS2 + (size_t)(tile0 + q % R) * (kP2 * 32), [&](int p, uint32_t sc) {
+      code_steps_down(sfl[q], x, y, g, a.w.c2.base4, a.w.c2.raw, [&](int p, uint32_t sc) {
                         uint2 av[2], av2[2];
                         uint32_t sfa[2];
                         act_frag2(av, av2, sfa, arow, arow2, srowm, p, live, live2, slive);
@@ -1455,8 +1464,7 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
       const int u = q / R, tile = tile0 + q % R;
       const size_t e = u_id(u);
       load_routed_w2(b, a.w, e, tile, lane);
-      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32), sfl[q], lane,
-                     x, y);
+      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.c2.raw, sfl[q], lane, x, y);
     } else {
       const int qq = q - nr, tile = tile0 + qq / 2, nt = 2 * tile + (qq & 1);
       const uint8_t* w = a.w.sh_w2 + (size_t)nt * 8 * kInter + g * 64 + 16 * t;
@@ -1472,8 +1480,7 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
       const bool live_u = (u_rows(u) >> g) & 1u;
       const uint8_t* arow = a.hq + ((size_t)u * kMaxRows + (live_u ? g : 0)) * kInter + 8 * t;
       const uint8_t* srow = a.hs + ((size_t)u * kMaxRows + (live_u ? g : 0)) * kJB;
-      code_steps_down(sfl[q], x, y, g, a.w.c2.base4,
-                      a.w.s2 + (size_t)u_id(u) * kS2 + (size_t)(tile0 + q % R) * (kP2 * 32), [&](int p, uint32_t sc) {
+      code_steps_down(sfl[q], x, y, g, a.w.c2.base4, a.w.c2.raw, [&](int p, uint32_t sc) {
                         uint2 av[2];
                         uint32_t sfa[2];
                         act_frag(av, sfa, arow, srow, p, live_u, odd);
@@ -1724,8 +1731,7 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_r16_compact(Para
       const int u = q / R, tile = tile0 + q % R;
       const size_t e = u_id(u);
       load_routed_w2(b, a.w, e, tile, lane);
-      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32), sfl[q], lane,
-                     x, y);
+      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.c2.raw, sfl[q], lane, x, y);
     } else {
       const int qq = q - nr, tile = tile0 + qq / 2, nt = 2 * tile + (qq & 1);
       const uint8_t* w = a.w.sh_w2 + (size_t)nt * 8 * kInter + g * 64 + 16 * t;
@@ -1744,8 +1750,7 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_r16_compact(Para
       const uint8_t* arow = base + (size_t)(live_u ? g : 0) * kInter;
       const uint8_t* arow2 = base + (size_t)(live2_u ? g + 8 : 0) * kInter;
       const uint8_t* srowm = a.hs + ((size_t)u * RB + (odd ? (live2_u ? g + 8 : 0) : (live_u ? g : 0))) * kJB;
-      code_steps_down(sfl[q], x, y, g, a.w.c2.base4,
-                      a.w.s2 + (size_t)u_id(u) * kS2 + (size_t)(tile0 + q % R) * (kP2 * 32), [&](int p, uint32_t sc) {
+      code_steps_down(sfl[q], x, y, g, a.w.c2.base4, a.w.c2.raw, [&](int p, uint32_t sc) {
                         uint2 av[2], av2[2];
                         uint32_t sfa[2];
                         act_frag2(av, av2, sfa, arow, arow2, srowm, p, live_u, live2_u, slive_u);
@@ -2017,15 +2022,16 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
         uint4 ba[KU][NT], bb[KU][NT];
         uint32_t sa[KU][NT], sb[KU][NT];
         const uint32_t* cw[NT];  // CS: the tiles' code blocks, raw flags of steps p0.., the pair's base
-        uint32_t fl[NT], b4[NT];
+        uint32_t fl[NT], b4[NT], rk[NT];  // rk: the raw group the next flagged step takes
+        const uint8_t* rw[NT];
         if constexpr (CS) {
 #pragma unroll
           for (int i = 0; i < NT; ++i) {
             const int ti = wi_n * NT + i, tile = 2 * jb + (ti & 1);
             const ScaleCode& kc = ti < 2 ? a.w.c1 : a.w.c3;
             cw[i] = kc.code + ((size_t)e * kT13 + tile) * kB13;
-            b4[i] = kc.base4;
-            fl[i] = code_flags_up(cw[i], p0);
+            b4[i] = kc.base4, rw[i] = kc.raw + g * 4;
+            fl[i] = code_flags_up(cw[i], p0, rk[i]);
           }
         }
         auto comp4 = [&](const uint4 (&b)[KU][NT], const uint32_t (&s)[KU][NT], int p) {
@@ -2062,8 +2068,11 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
             for (int x = 0; x < KU; ++x)
               if (p + x < p1)
 #pragma unroll
-                for (int i = 0; i < NT; ++i)
-                  s[x][i] = ldg_stream32_sel(f[i] >> (p - p0), 1u << x, sr4[i] + (p + x) * 32, cw[i] + p + x);
+                for (int i = 0; i < NT; ++i) {
+                  const uint32_t on = f[i] >> (p + x - p0) & 1u;
+                  s[x][i] = ldg_stream32_sel(on, 1u, rw[i] + (size_t)rk[i] * 32, cw[i] + p + x);
+                  rk[i] += on;
+                }
           };
           const uint32_t none[NT] = {};
           load4c(ba, sa, p0, none);
@@ -2074,7 +2083,7 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
 #pragma unroll
               for (int x = 0; x < 2 * KU; ++x)
                 if (p0 + x < p1 && (fl[i] >> x & 1u)) {
-                  const uint32_t v = ldg_stream32(sr4[i] + (p0 + x) * 32);
+                  const uint32_t v = ldg_stream32(rw[i] + (size_t)rk[i]++ * 32);
                   if (x < KU) sa[x][i] = v;
                   else sb[x - KU][i] = v;
                 }
@@ -2199,7 +2208,7 @@ __global__ void __launch_bounds__(256, 1) k_moe_down_rg(Params a) {
     if (q < nr) {
       const int u = q / R, tile = tile0 + q % R;
       const size_t e = U.id[u];
-      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32), sfl[CS ? q : 0], lane, x, y);
+      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.c2.raw, sfl[CS ? q : 0], lane, x, y);
     } else {
       const int tile = tile0 + (q - nr) / 2;
       x = __ldg(reinterpret_cast<const uint16_t*>(a.w.sh_s2 + (size_t)(tile / 2) * kKB2) + min(lane, kP2 - 1));
@@ -2263,8 +2272,7 @@ __global__ void __launch_bounds__(256, 1) k_moe_down_rg(Params a) {
   auto comp_cs = [&](const uint4 (&b)[kP2], uint32_t x, uint32_t y, int q, __nv_bfloat16 (&o)[kWRows][16]) {
     comp(b, q, o,
          [&](auto&& step) {
-           code_steps_down(sfl[CS ? q : 0], x, y, g, a.w.c2.base4,
-                           a.w.s2 + (size_t)U.id[q / R] * kS2 + (size_t)(tile0 + q % R) * (kP2 * 32), step);
+           code_steps_down(sfl[CS ? q : 0], x, y, g, a.w.c2.base4, a.w.c2.raw, step);
          },
          [&](int p) { return __shfl_sync(~0u, x, p); });
   };
@@ -2499,7 +2507,7 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact32(Par
     if (q < nr) {
       const int u = q / R, tile = tile0 + q % R;
       const size_t e = U.id[u];
-      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32), sfl[CS ? q : 0], lane, x, y);
+      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.c2.raw, sfl[CS ? q : 0], lane, x, y);
     } else {
       const int tile = tile0 + (q - nr) / 2;
       x = __ldg(reinterpret_cast<const uint16_t*>(a.w.sh_s2 + (size_t)(tile / 2) * kKB2) + min(lane, kP2 - 1));
@@ -2573,8 +2581,7 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact32(Par
   auto comp_cs = [&](const uint4 (&b)[kP2], uint32_t x, uint32_t y, int q) {
     comp(b, q,
          [&](auto&& step) {
-           code_steps_down(sfl[CS ? q : 0], x, y, g, a.w.c2.base4,
-                           a.w.s2 + (size_t)U.id[q / R] * kS2 + (size_t)(tile0 + q % R) * (kP2 * 32), step);
+           code_steps_down(sfl[CS ? q : 0], x, y, g, a.w.c2.base4, a.w.c2.raw, step);
          },
          [&](int p) { return __shfl_sync(~0u, x, p); });
   };
@@ -2741,9 +2748,14 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact56(Par
   if constexpr (CS) {
 #pragma unroll 1
     for (int q = warp + W * lane; q < nr; q += 32 * W)
-      sfl[q] = (uint8_t)__ldg(a.w.c2.code + ((size_t)U.id[q / R] * kT2 + tile0 + q % R) * kB2 + kP2);
+      sfl[q] = (uint8_t)(__ldg(a.w.c2.code + ((size_t)U.id[q / R] * kT2 + tile0 + q % R) * kB2 + kP2) & kFlags2);
     __syncwarp();
   }
+  // The kept byte is the flags alone: a unit with one reads its flag word again, for its first raw group.
+  auto sfl_word = [&](int q) -> uint32_t {
+    if constexpr (!CS) return 0u;
+    else return sfl[q] ? __ldg(a.w.c2.code + ((size_t)U.id[q / R] * kT2 + tile0 + q % R) * kB2 + kP2) : 0u;
+  };
 
   auto loadw = [&](uint4 (&b)[kP2], int q) {
     if (q < nr) {
@@ -2775,8 +2787,7 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact56(Par
     if (q < nr) {
       const int u = q / R, tile = tile0 + q % R;
       const size_t e = U.id[u];
-      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32),
-                     (uint32_t)sfl[CS ? q : 0], lane, x, y);
+      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.c2.raw, sfl_word(q), lane, x, y);
     } else {
       const int tile = tile0 + (q - nr) / 2;
       x = __ldg(reinterpret_cast<const uint16_t*>(a.w.sh_s2 + (size_t)(tile / 2) * kKB2) + min(lane, kP2 - 1));
@@ -2851,8 +2862,7 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact56(Par
   auto comp_cs = [&](const uint4 (&b)[kP2], uint32_t x, uint32_t y, int q) {
     comp(b, q,
          [&](auto&& step) {
-           code_steps_down((uint32_t)sfl[CS ? q : 0], x, y, g, a.w.c2.base4,
-                           a.w.s2 + (size_t)U.id[q / R] * kS2 + (size_t)(tile0 + q % R) * (kP2 * 32), step);
+           code_steps_down(sfl_word(q), x, y, g, a.w.c2.base4, a.w.c2.raw, step);
          },
          [&](int p) { return __shfl_sync(~0u, x, p); });
   };
@@ -3032,7 +3042,7 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact64(Par
     if constexpr (!kSfl9) {
 #pragma unroll 1
       for (int q = warp + W * lane; q < nr; q += 32 * W)
-        sfl[q] = (uint8_t)__ldg(a.w.c2.code + ((size_t)U.id[q / R] * kT2 + tile0 + q % R) * kB2 + kP2);
+        sfl[q] = (uint8_t)(__ldg(a.w.c2.code + ((size_t)U.id[q / R] * kT2 + tile0 + q % R) * kB2 + kP2) & kFlags2);
       __syncwarp();
     } else {
       const int nw = (nr + 31) >> 5;
@@ -3051,6 +3061,11 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact64(Par
     if constexpr (!CS) return 0u;
     else if constexpr (!kSfl9) return (uint32_t)sfl[q];
     else return (uint32_t)sfl[q] | (((sfl_hi[q >> 5] >> (q & 31)) & 1u) << 8);
+  };
+  // The kept byte is the flags alone: a unit with one reads its flag word again, for its first raw group.
+  auto sfl_word = [&](int q) -> uint32_t {
+    if constexpr (!CS) return 0u;
+    else return sfl_get(q) ? __ldg(a.w.c2.code + ((size_t)U.id[q / R] * kT2 + tile0 + q % R) * kB2 + kP2) : 0u;
   };
 
   // Lexical scope keeps routed ping-pong registers dead before the register-shared epilogue.
@@ -3086,8 +3101,7 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact64(Par
       if (RegShared || q < nr) {
         const int u = q / R, tile = tile0 + q % R;
         const size_t e = U.id[u];
-        code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32),
-                       sfl_get(q), lane, x, y);
+        code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.c2.raw, sfl_word(q), lane, x, y);
       } else {
         const int tile = tile0 + (q - nr) / 2;
         x = __ldg(reinterpret_cast<const uint16_t*>(a.w.sh_s2 + (size_t)(tile / 2) * kKB2) + min(lane, kP2 - 1));
@@ -3161,8 +3175,7 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact64(Par
     auto comp_cs = [&](const uint4 (&b)[kP2], uint32_t x, uint32_t y, int q) {
       comp(b, q,
            [&](auto&& step) {
-             code_steps_down(sfl_get(q), x, y, g, a.w.c2.base4,
-                             a.w.s2 + (size_t)U.id[q / R] * kS2 + (size_t)(tile0 + q % R) * (kP2 * 32), step);
+             code_steps_down(sfl_word(q), x, y, g, a.w.c2.base4, a.w.c2.raw, step);
            },
            [&](int p) { return __shfl_sync(~0u, x, p); });
     };
@@ -3391,6 +3404,42 @@ __global__ void k_scale_code(const uint8_t* __restrict__ s, size_t tiles, int P,
   if ((threadIdx.x & 31) == 0 && n) atomicAdd(coded, (unsigned long long)n);
 }
 
+// Step p of a code block's raw group, as an index in ScaleCode::raw (whichever way the block keeps its first)
+__device__ __forceinline__ uint32_t code_raw_index(const uint32_t* blk, int P, int p) {
+  uint32_t r = P <= kCodePacked ? blk[P] >> P : blk[P + (P + 31) / 32];
+  for (int j = 0; j < p >> 5; ++j) r += __popc(blk[P + j]);
+  return r + __popc(blk[P + (p >> 5)] & ((1u << (p & 31)) - 1u));
+}
+// scale_raw: thread = step: its group's bytes to their place in raw, if flagged
+__global__ void k_scale_raw(const uint8_t* __restrict__ s, size_t tiles, int P, const uint32_t* __restrict__ code,
+                            uint8_t* __restrict__ raw) {
+  const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+  if (i >= tiles * P) return;
+  const int p = (int)(i % P);
+  const uint32_t* blk = code + i / P * code_block_words(P);
+  if (!(blk[P + (p >> 5)] >> (p & 31) & 1u)) return;
+  const uint4* from = reinterpret_cast<const uint4*>(s + i * 32);
+  uint4* to = reinterpret_cast<uint4*>(raw + (size_t)code_raw_index(blk, P, p) * 32);
+  to[0] = from[0], to[1] = from[1];
+}
+// scale_raw: thread = scale word: rebuilt from the code against s
+__global__ void k_scale_check(const uint8_t* __restrict__ s, size_t tiles, int P, const uint32_t* __restrict__ code,
+                              uint32_t base4, const uint8_t* __restrict__ raw, size_t raw_groups,
+                              unsigned long long* __restrict__ bad) {
+  const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+  if (i >= tiles * P * 8) return;
+  const int g = (int)(i & 7), p = (int)(i / 8 % P);
+  const uint32_t* blk = code + i / 8 / P * code_block_words(P);
+  uint32_t v = ((blk[p] >> g) & 0x01010101u) + base4;
+  bool ok = true;
+  if (blk[P + (p >> 5)] >> (p & 31) & 1u) {
+    const uint32_t r = code_raw_index(blk, P, p);
+    ok = r < raw_groups;
+    if (ok) v = reinterpret_cast<const uint32_t*>(raw + (size_t)r * 32)[g];
+  }
+  if (!ok || v != reinterpret_cast<const uint32_t*>(s)[i]) atomicAdd(bad, 1ull);
+}
+
 template <class F>
 int resident_ctas(F kernel, int threads, size_t smem) {
   int n = 0, sms = 0, dev = 0;
@@ -3450,6 +3499,7 @@ void launch_up(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
     return v ? std::atoi(v) : 1;
   }();
   const bool cs = kCs && p.w.c1.code && p.w.c3.code;
+  if (!cs) need_scales(p.w.s1, "moe_up");
   const bool nr = kCs && p.logits == nullptr;
   const bool pu = nr && p.u != nullptr;
   static const int resident = resident_ctas(kernel, threads, 0);
@@ -3478,6 +3528,7 @@ void launch_down(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
     // the builds that read the scale code: the engine's (variant 2 at one row, 4 above)
     constexpr bool kCs = (W == 4 && R == 1) || (W == 16 && R == 4);
     const bool cs = kCs && p.w.c2.code;
+    if (!cs) need_scales(p.w.s2, "moe_down");
     const bool nr = kCs && p.logits == nullptr;
     if constexpr (kCs) {
       if (cfg.compact && nr) {
@@ -3530,6 +3581,7 @@ void launch_down(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
   } else {
     constexpr bool kCs = (W == 8 && R == 4) || (W == 8 && R == 2);  // down16 2 & 1
     const bool cs = kCs && p.w.c2.code;
+    if (!cs) need_scales(p.w.s2, "moe_down");
     const bool nr = kCs && p.logits == nullptr;
     if constexpr (kCs) {
       if (cfg.compact && nr) {
@@ -3588,7 +3640,8 @@ void tile_fp4_288(const uint8_t* w, const uint8_t* s, uint8_t* wt, uint8_t* st_,
 
 size_t scale_code_words(int E, int N, int KB) { return (size_t)E * (N / 16) * code_block_words(KB / 2); }
 
-double scale_code(const uint8_t* s, int E, int N, int KB, uint32_t* code, int* base, cudaStream_t st) {
+double scale_code(const uint8_t* s, int E, int N, int KB, uint32_t* code, int* base, size_t* raw_groups,
+                  cudaStream_t st) {
   if (E < 1 || N % 16 || KB % 2) die("scale_code: E=%d N=%d KB=%d", E, N, KB);
   const size_t n = (size_t)E * N * KB, tiles = (size_t)E * (N / 16);
   const int P = KB / 2;
@@ -3612,7 +3665,77 @@ double scale_code(const uint8_t* s, int E, int N, int KB, uint32_t* code, int* b
   CUDA_CHECK(cudaStreamSynchronize(st));
   CUDA_CHECK(cudaFree(d));
   *base = b;
+  // each tile's first raw group: the count before it
+  const int FW = (P + 31) / 32, BW = code_block_words(P);
+  std::vector<uint32_t> c(tiles * BW);
+  CUDA_CHECK(cudaMemcpyAsync(c.data(), code, c.size() * 4, cudaMemcpyDeviceToHost, st));
+  CUDA_CHECK(cudaStreamSynchronize(st));
+  size_t n_raw = 0;
+  for (size_t t = 0; t < tiles; ++t) {
+    uint32_t* f = &c[t * BW + P];
+    int here = 0;
+    for (int j = 0; j < FW; ++j) here += __builtin_popcount(f[j]);
+    if (P > kCodePacked) f[FW] = (uint32_t)n_raw;
+    else f[0] |= (uint32_t)n_raw << P;
+    n_raw += here;
+  }
+  if (n_raw != tiles * P - h[256]) die("scale_code: %zu groups flagged, %zu counted", n_raw, (size_t)(tiles * P - h[256]));
+  if (n_raw >> (P > kCodePacked ? 32 : 32 - P)) die("scale_code: %zu raw groups of %d-step tiles", n_raw, P);
+  CUDA_CHECK(cudaMemcpyAsync(code, c.data(), c.size() * 4, cudaMemcpyHostToDevice, st));
+  CUDA_CHECK(cudaStreamSynchronize(st));
+  *raw_groups = n_raw;
   return (double)h[256] / (double)(tiles * P);
+}
+
+void scale_raw(const uint8_t* s, int E, int N, int KB, const uint32_t* code, int base, uint8_t* raw,
+               size_t raw_groups, cudaStream_t st) {
+  const int P = KB / 2;
+  const size_t tiles = (size_t)E * (N / 16), steps = tiles * P;
+  k_scale_raw<<<(unsigned)((steps + 255) / 256), 256, 0, st>>>(s, tiles, P, code, raw);
+  CUDA_CHECK(cudaGetLastError());
+  unsigned long long *d, bad = 0;
+  CUDA_CHECK(cudaMalloc(&d, sizeof *d));
+  CUDA_CHECK(cudaMemsetAsync(d, 0, sizeof *d, st));
+  k_scale_check<<<(unsigned)((steps * 8 + 255) / 256), 256, 0, st>>>(s, tiles, P, code, (uint32_t)base * 0x01010101u, raw,
+                                                                     raw_groups, d);
+  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(cudaMemcpyAsync(&bad, d, sizeof bad, cudaMemcpyDeviceToHost, st));
+  CUDA_CHECK(cudaStreamSynchronize(st));
+  CUDA_CHECK(cudaFree(d));
+  if (bad) die("scale_raw: %llu of %zu scale words come back wrong from their code", bad, steps * 8);
+}
+
+CodedScales code_scales(MoeWeights& w, int E, cudaStream_t st) {
+  const uint8_t* s[3] = {w.s1, w.s3, w.s2};
+  ScaleCode* c[3] = {&w.c1, &w.c3, &w.c2};
+  const int N[3] = {kInter, kInter, kDim}, KB[3] = {kKB1, kKB1, kKB2};
+  const size_t n13 = scale_code_words(E, kInter, kKB1), n2 = scale_code_words(E, kDim, kKB2);
+  const size_t at[3] = {0, n13, 2 * n13};
+  CodedScales r;
+  r.code_bytes = (2 * n13 + n2) * 4;
+  uint32_t* tmp;  // the raw groups are counted before the one allocation is made
+  CUDA_CHECK(cudaMalloc(&tmp, r.code_bytes));
+  int b[3];
+  size_t n_raw[3];
+  for (int i = 0; i < 3; ++i) {
+    r.share[i] = scale_code(s[i], E, N[i], KB[i], tmp + at[i], &b[i], &n_raw[i], st);
+    r.raw_bytes += n_raw[i] * 32;
+  }
+  CUDA_CHECK(cudaMalloc(&r.mem, r.code_bytes + r.raw_bytes));
+  CUDA_CHECK(cudaMemcpyAsync(r.mem, tmp, r.code_bytes, cudaMemcpyDeviceToDevice, st));
+  const uint32_t* code = static_cast<const uint32_t*>(r.mem);
+  uint8_t* raw = static_cast<uint8_t*>(r.mem) + r.code_bytes;
+  for (int i = 0; i < 3; ++i) {
+    *c[i] = {code + at[i], (uint32_t)b[i] * 0x01010101u, raw};
+    scale_raw(s[i], E, N[i], KB[i], c[i]->code, b[i], raw, n_raw[i], st);
+    raw += n_raw[i] * 32;
+  }
+  CUDA_CHECK(cudaFree(tmp));
+  return r;
+}
+
+void need_scales(const uint8_t* s, const char* kernel) {
+  if (!s) die("moe: this variant of %s reads the experts' scales, which are coded and gone", kernel);
 }
 
 size_t moe_workspace_bytes() { return kCtrOff + 2 * sizeof(int); }
@@ -3692,6 +3815,8 @@ static void run_moe_rows(const Params& p, int M, const MoeWeights& w, cudaStream
   gq &= 15;
   if (gq != 2 && gq != 4) gq = M <= 2 * kMaxRows ? 2 : 4;
   const bool csu = !raw && w.c1.code && w.c3.code, csd = !raw && w.c2.code;
+  if (!csu) need_scales(w.s1, "moe_up (wide)");
+  if (!csd) need_scales(w.s2, "moe_down (wide)");
   static const int res[4] = {resident_ctas(k_moe_up_rg<2, false, DraftTop3>, 256, 0),
                              resident_ctas(k_moe_up_rg<4, false, DraftTop3>, 256, 0),
                              resident_ctas(k_moe_up_rg<2, true, DraftTop3>, 256, 0),

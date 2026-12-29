@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <thread>
+#include <utility>
 
 #include "model/config.h"
 #include "model/v17_flags.h"
@@ -56,7 +57,18 @@ WeightFile::WeightFile(const std::string& path, int rank, int world) : path_(pat
 
 WeightFile::~WeightFile() {
   if (arena_) cudaFree(arena_);
+  for (void* g : group_)
+    if (g) cudaFree(g);
   if (fd_ >= 0) ::close(fd_);
+}
+
+uint64_t WeightFile::drop(int group) {
+  if (group < 1 || group >= kGroups) die("%s: no weight group %d", path_.c_str(), group);
+  if (!group_[group]) return 0;
+  for (DeviceTensor& t : tensors_)
+    if (t.group == group) t.data = nullptr;
+  CUDA_CHECK(cudaFree(std::exchange(group_[group], nullptr)));
+  return std::exchange(group_bytes_[group], 0);
 }
 
 const DeviceTensor* WeightFile::find(const std::string& name) const {
@@ -103,32 +115,42 @@ LoadStats WeightFile::load(const LoadOptions& opt) {
   // reserves a gap for expansion after each selected expert tensor.
   struct Job {
     uint64_t file, arena, len;
+    int group;
   };
   std::vector<Job> ext, jobs;
   std::vector<size_t> chosen;
   const bool pack288 = model::tp8_w2_pack288();
-  uint64_t total = 0, scratch_bytes = 0, read_bytes = 0;
+  uint64_t used[kGroups] = {}, reserved_all = 0, scratch_bytes = 0, read_bytes = 0;
   for (size_t i = 0; i < tensors_.size(); i++) {
     DeviceTensor& t = tensors_[i];
     if (opt.select && !opt.select(t)) continue;
     const uint64_t padded = align_up(t.bytes);
     const ExpertPad pad = opt.pad_experts ? expert_pad(t, pack288) : ExpertPad{};
     const size_t reserved = pad.rows ? align_up(pad.bytes()) : padded;
-    if (opt.limit && total + reserved > opt.limit) break;
+    if (opt.limit && reserved_all + reserved > opt.limit) break;
     if (pad.rows) scratch_bytes = std::max(scratch_bytes, t.bytes);
-    t.offset = total;
+    t.group = opt.group ? opt.group(t) : 0;
+    if (t.group < 0 || t.group >= kGroups) die("%s: %s: no weight group %d", path_.c_str(), t.name.c_str(), t.group);
+    uint64_t& end = used[t.group];
+    t.offset = end;
     chosen.push_back(i);
-    if (!ext.empty() && ext.back().file + ext.back().len == t.file_offset &&
-        ext.back().arena + ext.back().len == total) ext.back().len += padded;
-    else ext.push_back({t.file_offset, total, padded});
-    total += reserved;
+    if (!ext.empty() && ext.back().group == t.group && ext.back().file + ext.back().len == t.file_offset &&
+        ext.back().arena + ext.back().len == end) ext.back().len += padded;
+    else ext.push_back({t.file_offset, end, padded, t.group});
+    end += reserved, reserved_all += reserved;
     read_bytes += padded;
   }
-  if (!total) die("%s: no tensor selected", path_.c_str());
+  if (!used[0]) die("%s: no tensor selected", path_.c_str());
   for (auto& x : ext)
-    for (uint64_t o = 0; o < x.len; o += chunk) jobs.push_back({x.file + o, x.arena + o, std::min(chunk, x.len - o)});
-  CUDA_CHECK(cudaMalloc(&arena_, total));
-  arena_bytes_ = total;
+    for (uint64_t o = 0; o < x.len; o += chunk)
+      jobs.push_back({x.file + o, x.arena + o, std::min(chunk, x.len - o), x.group});
+  CUDA_CHECK(cudaMalloc(&arena_, used[0]));
+  arena_bytes_ = used[0];
+  for (int g = 1; g < kGroups; ++g) {
+    if (used[g]) CUDA_CHECK(cudaMalloc(&group_[g], used[g]));
+    group_bytes_[g] = used[g];
+  }
+  const auto base = [&](int g) { return static_cast<uint8_t*>(g ? group_[g] : arena_); };
 
   double t0 = now_s();
   std::atomic<size_t> next{0};
@@ -147,7 +169,7 @@ LoadStats WeightFile::load(const LoadOptions& opt) {
       const Job& j = jobs[k];
       if (pending[cur]) CUDA_CHECK(cudaEventSynchronize(ev[cur]));
       pread_all(fd_, buf[cur], j.len, j.file);
-      CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(arena_) + j.arena, buf[cur], j.len, cudaMemcpyHostToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(base(j.group) + j.arena, buf[cur], j.len, cudaMemcpyHostToDevice, st));
       CUDA_CHECK(cudaEventRecord(ev[cur], st));
       pending[cur] = true;
       cur ^= 1;
@@ -167,7 +189,7 @@ LoadStats WeightFile::load(const LoadOptions& opt) {
   s.bytes = read_bytes;
   s.seconds = now_s() - t0;
   s.gbps = read_bytes / s.seconds / 1e9;
-  for (size_t i : chosen) tensors_[i].data = static_cast<uint8_t*>(arena_) + tensors_[i].offset;
+  for (size_t i : chosen) tensors_[i].data = base(tensors_[i].group) + tensors_[i].offset;
 
   if (opt.verify_crc) {
     double t1 = now_s();

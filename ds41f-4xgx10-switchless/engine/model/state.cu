@@ -116,6 +116,16 @@ bool Pool::take_at(size_t off, size_t bytes) {
   return true;
 }
 
+size_t Pool::take_last(size_t unit, size_t from) {
+  for (auto it = free.rbegin(); it != free.rend(); ++it) {
+    const size_t end = (it->first + it->second) / unit * unit;
+    if (end < unit || end - unit < std::max(it->first, from)) continue;
+    take_at(end - unit, unit);
+    return end - unit;
+  }
+  return kNone;
+}
+
 size_t Pool::largest() const {
   size_t n = 0;
   for (const auto& f : free) n = std::max(n, f.second);
@@ -333,53 +343,104 @@ void Model::Impl::state_keep(uint64_t gen) {
                 "in %.1f ms\n", n, s.dbytes / 1073741824.0, 1e3 * (t1 - t0), f.size() / 1024.0, 1e3 * (wall_s() - t1));
 }
 
-void Model::Impl::state_reserve(size_t bytes, size_t attic_bytes) {
+void Model::Impl::state_reserve(size_t bytes, size_t attic_bytes, size_t limit) {
   Store& s = store_of();
   if (s.pool.base) die("state: the store's pool is reserved once");
-  bytes = bytes / kPoolGrain * kPoolGrain;
+  bytes = bytes / attic::kSlice * attic::kSlice;
   if (!bytes) return;
-  if (attic_bytes > 0) {
-    auto ap = std::make_unique<attic::Pool>();
-    std::string why;
-    const size_t aligned = bytes / attic::kSlice * attic::kSlice;
-    if (aligned > 0 && ap->reserve(aligned, std::min(attic_bytes, aligned), &why)) {
-      s.pool.base = ap->base();
-      s.pool.size = ap->size();
-      s.pool.free.emplace(0, ap->size());
-      s.attic_pool = std::move(ap);
-      return;
-    }
-    std::printf("attic: rank %d: falling back to cudaMalloc (%s)\n", rank, why.c_str());
+  // what the warm-up's steps left live is no session's, and its memory is not the pool's
+  for (int i = 0; i < nslots; ++i) kv_trim(i, 0);
+  auto mem = std::make_unique<attic::Pool>();
+  std::string why;
+  if (attic_bytes > 0 && !mem->reserve(bytes, std::min(attic_bytes, bytes), &why)) {
+    std::printf("attic: rank %d: going on without it (%s)\n", rank, why.c_str());
+    attic_bytes = 0;
   }
-  void* p = nullptr;
-  CUDA_CHECK(cudaMalloc(&p, bytes));
-  s.pool.base = static_cast<uint8_t*>(p);
-  s.pool.size = bytes;
-  s.pool.free.emplace(0, bytes);
+  if (!attic_bytes && !mem->reserve(bytes, 0, &why)) die("state: the store's pool of %zu bytes: %s", bytes, why.c_str());
+  s.pool.base = mem->base();
+  s.pool.size = mem->size();
+  s.pool.free.emplace(0, mem->size());
+  s.limit = std::min(limit, mem->size());
+  s.mem = std::move(mem);
 }
 
-// A block for session h. While none is free, the least recently used session that the current command
-// does not use is evicted (every rank evicts the same): spilled to the disk tier, or freed without one;
-// nullptr when none is left to evict.
+// ---- the live KV's memory (live_kv.h) -------------------------------------------------------------
+
+void Model::Impl::kv_grow(int slot, int to) {
+  Store& s = store_of();
+  const auto take = [&]() -> LiveKv::Chunk {
+    while (s.mem) {
+      const size_t off = s.pool.take_last(LiveKv::kChunk, s.mem->attic_size());
+      if (off != Pool::kNone) return {s.mem->slice(off), off};
+      if (store_make_room(-1)) continue;
+      // Only the sessions of this command and of the slots are left. The latter's pages are copies of what
+      // the slots hold; the next save starts them again (state_save).
+      size_t gone = 0;
+      for (const int h : s.in_slots) {
+        const auto it = s.sess.find(h);
+        if (it == s.sess.end() || it->second.disk || it->second.pages.empty()) continue;
+        for (uint8_t* p : it->second.pages) store_release(p, kPageBytes);
+        gone += it->second.pages.size();
+        it->second.pages.clear();
+        it->second.saved = 0;
+        break;
+      }
+      if (gone) continue;
+      if (!s.own_said && rank == 0)
+        std::printf("state: the live KV goes past the pool (%.2f GiB live, %.2f of %.2f GiB stored)\n",
+                    live->bytes() / 1073741824.0, s.bytes / 1073741824.0, s.pool.size / 1073741824.0);
+      s.own_said = true;
+      break;
+    }
+    return LiveKv::own_chunk();
+  };
+  // Zeroed on the stream: behind whatever still reads or writes the block as the store's, ahead of the step
+  // this is for; and every rank's bytes are alike whatever theirs were before.
+  live->grow(slot, to, take, [&](uint64_t va, size_t bytes) {
+    CUDA_CHECK(cudaMemsetAsync(reinterpret_cast<void*>(va), 0, bytes, st));
+  });
+}
+
+void Model::Impl::kv_trim(int slot, int to) {
+  if (!live || live->held(slot) <= live->need(slot, to)) return;
+  drain();
+  CUDA_CHECK(cudaDeviceSynchronize());  // the prefill's side streams too: an address in use cannot go
+  Store& s = store_of();
+  live->shrink(slot, to, [&](const LiveKv::Chunk& c) {
+    if (c.off == LiveKv::kOwn) LiveKv::free_own(c);
+    else s.pool.give_off(c.off, LiveKv::kChunk);
+  });
+}
+
+// The least recently used session that the current command does not use, nor h, is evicted (every rank evicts
+// the same): spilled to the disk tier, or freed without one. False when none is left to evict.
+bool Model::Impl::store_make_room(int h) {
+  Store& s = store_of();
+  int victim = -1;
+  uint64_t oldest = UINT64_MAX;
+  for (const auto& [k, ss] : s.sess)
+    if (k != h && !ss.disk && ss.used < oldest && std::find(s.pinned.begin(), s.pinned.end(), k) == s.pinned.end())
+      victim = k, oldest = ss.used;
+  if (victim < 0) return false;
+  state_spill(victim);
+  return true;
+}
+
+// A block for session h, others evicted while none is free; nullptr when none is left to evict.
 uint8_t* Model::Impl::store_alloc(int h, size_t bytes) {
   Store& s = store_of();
   for (;;) {
-    if (uint8_t* p = s.pool.take(bytes)) {
-      s.bytes += Pool::round(bytes);
-      return p;
-    }
-    int victim = -1;
-    uint64_t oldest = UINT64_MAX;
-    for (const auto& [k, ss] : s.sess)
-      if (k != h && !ss.disk && ss.used < oldest && std::find(s.pinned.begin(), s.pinned.end(), k) == s.pinned.end())
-        victim = k, oldest = ss.used;
-    if (victim < 0) {
-      if (rank == 0)
-        std::printf("state: no room for %.1f MiB of session %d's state (%.2f of %.2f GiB in use)\n",
-                    bytes / 1048576.0, h, s.bytes / 1073741824.0, s.pool.size / 1073741824.0);
-      return nullptr;
-    }
-    state_spill(victim);
+    if (s.bytes + Pool::round(bytes) <= s.limit)
+      if (uint8_t* p = s.pool.take(bytes)) {
+        s.bytes += Pool::round(bytes);
+        return p;
+      }
+    if (store_make_room(h)) continue;
+    if (rank == 0)
+      std::printf("state: no room for %.1f MiB of session %d's state (%.2f GiB stored and %.2f live of %.2f)\n",
+                  bytes / 1048576.0, h, s.bytes / 1073741824.0, (live ? live->bytes() : 0) / 1073741824.0,
+                  s.pool.size / 1073741824.0);
+    return nullptr;
   }
 }
 
@@ -610,10 +671,11 @@ void Model::Impl::store_release(uint8_t* p, size_t bytes) {
 
 // Compressed caches of positions [from, to): entries [from / ratio, to / ratio) of every kv source
 // (an entry is complete once its last position is in). Without room for every page, as far as the
-// pages go.
+// pages go. From an earlier position when the pages before `from` went to make room (kv_grow): the slot
+// holds the session from 0 on.
 void Model::Impl::state_save(int h, int from, int to) {
   Store::Sess& ss = use_blocks(*this, h);
-  if (from > ss.saved) die("state: session %d saves [%d, %d) with %d saved", h, from, to, ss.saved);
+  from = std::min(from, ss.saved);
   while ((int)ss.pages.size() * kPagePos < to) {
     uint8_t* p = store_alloc(h, kPageBytes);
     if (!p) break;
@@ -639,6 +701,7 @@ void Model::Impl::state_load(int h, int to) {
   if (!store_of().sess.count(h)) die("state: session %d loads with nothing stored", h);
   Store::Sess& ss = use_blocks(*this, h);
   if (to > ss.saved) die("state: session %d loads %d positions of %d", h, to, ss.saved);
+  kv_ensure(cur_slot, to);
   for (int k = 0; k < kKvSlots; ++k) {
     const int ratio = k < 3 ? 2 : 1, E = kPagePos / ratio;
     const KvSrc& dst = kvs[k];
@@ -864,12 +927,26 @@ void Model::Impl::state_drop_snap(int h, int pos) {
   it->second.snaps.erase(i);
 }
 
-void Model::state_reserve(size_t bytes, size_t attic_bytes) { d_->state_reserve(bytes, attic_bytes); }
-size_t Model::state_capacity() const { return d_->store_s ? d_->store_s->pool.size : 0; }
+void Model::state_reserve(size_t bytes, size_t attic_bytes, size_t limit) { d_->state_reserve(bytes, attic_bytes, limit); }
+size_t Model::state_capacity() const { return d_->store_s ? d_->store_s->limit : 0; }
+size_t Model::state_pool() const { return d_->store_s ? d_->store_s->pool.size : 0; }
 size_t Model::state_attic_capacity() const {
-  return (d_->store_s && d_->store_s->attic_pool) ? d_->store_s->attic_pool->attic_size() : 0;
+  return (d_->store_s && d_->store_s->mem) ? d_->store_s->mem->attic_size() : 0;
 }
-void Model::state_pin(const std::vector<int>& h) { d_->store_of().pinned = h; }
+void Model::state_pin(const std::vector<int>& h, const std::vector<int>& in_slots) {
+  Store& s = d_->store_of();
+  s.pinned = h;
+  s.in_slots.clear();
+  for (const int k : in_slots)
+    if (std::find(h.begin(), h.end(), k) == h.end()) s.in_slots.push_back(k);
+  s.pinned.insert(s.pinned.end(), s.in_slots.begin(), s.in_slots.end());
+}
+void Model::kv_trim(int slot, int positions) { d_->kv_trim(slot, positions); }
+size_t Model::kv_bytes(int slot) const {
+  if (!d_->live) return 0;
+  return slot < 0 ? d_->live->bytes() : d_->live->held(slot) * LiveKv::kChunk;
+}
+size_t Model::kv_full_bytes() const { return d_->live ? d_->live->full_bytes() : 0; }
 std::vector<int> Model::state_evicted() {
   std::vector<int> v;
   if (d_->store_s) v.swap(d_->store_s->evicted);

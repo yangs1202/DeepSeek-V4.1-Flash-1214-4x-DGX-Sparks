@@ -1820,17 +1820,11 @@ static void test_moe_code() {
   pool.w2 = dev_fill16(kPoolE * w2b, 5), pool.s2 = synth(s2b);
   auto coded = [&](const dsk::MoeWeights& w, int E, const char* name) {
     dsk::MoeWeights c = w;
-    const size_t n13 = dsk::scale_code_words(E, I, D / 32), n2 = dsk::scale_code_words(E, D, I / 32);
-    uint32_t* code = dev_alloc<uint32_t>(2 * n13 + n2);
-    int b1, b3, b2;
-    const double f1 = dsk::scale_code(w.s1, E, I, D / 32, code, &b1, 0);
-    const double f3 = dsk::scale_code(w.s3, E, I, D / 32, code + n13, &b3, 0);
-    const double f2 = dsk::scale_code(w.s2, E, D, I / 32, code + 2 * n13, &b2, 0);
-    c.c1 = {code, (uint32_t)b1 * 0x01010101u};
-    c.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
-    c.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
-    printf("  %-10s groups coded: w1 %.2f %% ({%d, %d}), w3 %.2f %% ({%d, %d}), w2 %.2f %% ({%d, %d})\n", name, 100 * f1,
-           b1, b1 + 1, 100 * f3, b3, b3 + 1, 100 * f2, b2, b2 + 1);
+    const dsk::CodedScales cs = dsk::code_scales(c, E, 0);
+    const int b1 = c.c1.base4 & 0xFF, b3 = c.c3.base4 & 0xFF, b2 = c.c2.base4 & 0xFF;
+    printf("  %-10s groups coded: w1 %.2f %% ({%d, %d}), w3 %.2f %% ({%d, %d}), w2 %.2f %% ({%d, %d})\n", name,
+           100 * cs.share[0], b1, b1 + 1, 100 * cs.share[1], b3, b3 + 1, 100 * cs.share[2], b2, b2 + 1);
+    c.s1 = c.s3 = c.s2 = nullptr;  // as in the model: a kernel that still read them would fault
     return c;
   };
   const dsk::MoeWeights refc = coded(ref, E0, "reference"), poolc = coded(pool, kPoolE, "pool");
@@ -2309,16 +2303,10 @@ static void test_rg() {
     pool.w2 = dev_fill16(kPoolE * w2b, 5), pool.s2 = synth(s2b);
     dsk::MoeWeights poolc = pool;  // the same weights with their scales' 1-bit code
     {
-      const size_t n13 = dsk::scale_code_words(kPoolE, I, D / 32), n2 = dsk::scale_code_words(kPoolE, D, I / 32);
-      uint32_t* code = dev_alloc<uint32_t>(2 * n13 + n2);
-      int b1, b3, b2;
-      const double f1 = dsk::scale_code(pool.s1, kPoolE, I, D / 32, code, &b1, 0);
-      const double f3 = dsk::scale_code(pool.s3, kPoolE, I, D / 32, code + n13, &b3, 0);
-      const double f2 = dsk::scale_code(pool.s2, kPoolE, D, I / 32, code + 2 * n13, &b2, 0);
-      poolc.c1 = {code, (uint32_t)b1 * 0x01010101u};
-      poolc.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
-      poolc.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
-      printf("  moe pool: groups coded w1 %.1f %%, w3 %.1f %%, w2 %.1f %%\n", 100 * f1, 100 * f3, 100 * f2);
+      const dsk::CodedScales cs = dsk::code_scales(poolc, kPoolE, 0);
+      printf("  moe pool: groups coded w1 %.1f %%, w3 %.1f %%, w2 %.1f %%\n", 100 * cs.share[0], 100 * cs.share[1],
+             100 * cs.share[2]);
+      poolc.s1 = poolc.s3 = poolc.s2 = nullptr;
     }
     auto* dx = reinterpret_cast<__nv_bfloat16*>(to_dev(rows64(x.as<uint16_t>(), D)));
     uint8_t *dq = dev_alloc<uint8_t>((size_t)64 * D), *dqs = dev_alloc<uint8_t>((size_t)64 * D / 32);

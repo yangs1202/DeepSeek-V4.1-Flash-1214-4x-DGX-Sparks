@@ -395,6 +395,23 @@ class TooManyRows(ValueError):
     """The images of one request take more rows than the cap (the reply's code: too_many_rows)."""
 
 
+def _is_encoder_error(exc: Exception) -> bool:
+    """Server/GPU runtime failures (CUDA OOM, AcceleratorError, etc.) that are not the client's fault."""
+    accel_err = getattr(torch, "AcceleratorError", None)
+    if isinstance(accel_err, type) and issubclass(accel_err, BaseException) and isinstance(exc, accel_err):
+        return True
+    cuda_oom = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
+    if isinstance(cuda_oom, type) and issubclass(cuda_oom, BaseException) and isinstance(exc, cuda_oom):
+        return True
+    msg = str(exc).lower()
+    return (
+        "cuda error" in msg
+        or "cuda out of memory" in msg
+        or "cudaerrormemoryallocation" in msg
+        or ("out of memory" in msg and any(k in msg for k in ("cuda", "gpu", "nccl", "cublas", "cudnn")))
+    )
+
+
 def row_limit(req):
     """The cap on a request's rows in total: --max-rows, or the request's own max_rows when lower."""
     limit = a.max_rows
@@ -555,11 +572,13 @@ class H(socketserver.BaseRequestHandler):
                 else:
                     imgs, data = handle(req)
                     hdr = {"ok": True, "images": imgs}
-            except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
+            except Exception as e:  # noqa: BLE001  (client errors -> 400; CUDA/GPU runtime errors -> 503)
                 log("error:", repr(e))
                 hdr, data = {"ok": False, "error": str(e)[:500]}, b""
                 if isinstance(e, TooManyRows):
                     hdr["code"] = "too_many_rows"
+                elif _is_encoder_error(e):
+                    hdr["code"] = "encoder_error"
             _last = time.time()
             j = json.dumps(hdr).encode()
             s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", len(data)) + data)
