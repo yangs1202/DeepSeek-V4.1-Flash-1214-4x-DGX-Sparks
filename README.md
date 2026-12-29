@@ -21,7 +21,7 @@
 
 ### TP4 switchless 운영 레시피
 
-엔진 `7cccac2`에서 사용한 설정이다. `scripts/local.sh`에 아래 값을 지정하고 노드 주소, 경로, 인증 및 관측 설정은 각 환경에 맞게 관리한다. `ENGINE_EXTRA_ARGS`에 이미 다른 옵션이 있다면 중복 없이 합친다.
+엔진 `388874a`에서 사용한 설정이다. `scripts/local.sh`에 아래 값을 지정하고 노드 주소, 경로, 인증 및 관측 설정은 각 환경에 맞게 관리한다. `ENGINE_EXTRA_ARGS`에 이미 다른 옵션이 있다면 중복 없이 합친다.
 
 ```bash
 HF_REVISION=1589ebaad349c28fa53ee02584ff0b48c1728522
@@ -40,6 +40,7 @@ ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_SWA_COVER=1"
 ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_ENGRAM_YIELD=1"
 ENGINE_EXTRA_ARGS+=" --setenv DSGB10_ENGRAM_DECODE_FIRST=1"
 ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_NEST=1024"
+ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_WARM_TURN=1"
 ```
 
 `DRY_RUN=1 ./start-switchless.sh restart`로 인자를 확인한다. 유휴 시 paired 프리필은 최대 16,384행, 디코드 중에는 최대 8,192행을 처리한다. `PREFILL_ROWS`를 바꾸면 재기동 후 기존 KV 캐시를 재사용할 수 없다.
@@ -55,10 +56,20 @@ ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_NEST=1024"
 
 후속 요청의 프리필을 더 길게 실행하면서 선행 요청 3건의 최대 프레임 간격은 81ms에서 238ms로 늘었다. 도구 호출이 연속되는 세션의 완료 시간을 우선해 운영에서는 `DSGB10_PF_LONG_LAYERS`를 껐다.
 
+### 캐시를 재사용하는 연속 요청
+
+32K 문맥 두 개를 준비하고 한 세션이 1,600토큰을 생성하는 동안 다른 세션에서 64토큰 응답을 8회 연속 요청했다. 신규 입력은 순서대로 159, 419, 789, 969, 219, 519, 859, 709토큰이다. 실제 도구를 실행하지 않은 합성 실험이며, 캐시가 섞이지 않도록 조건별로 첫 글자를 달리했다. 두 조건 모두 temperature 0, thinking 비활성으로 3회 측정했다.
+
+| 설정 | 평균 후속 TTFT | 8회 응답 시간 합계 평균 | 동시 1,600토큰 응답 평균 | 동시 응답 최대 수신 간격 |
+|---|---:|---:|---:|---:|
+| `7cccac2` 긴 요청 옵션 꺼짐 | 333ms | 9.825초 | 21.772초 | 69ms |
+| `388874a` 캐시 후속 요청 옵션 켜짐 | 264ms | 9.338초 | 22.129초 | 90ms |
+
 ### upstream 대비 수정한 것
 
 | 커밋 | 파일 | 내용 |
 |---|---|---|
+| `388874a` | `engine/server/serve.cpp`, `weave.h`, `tests/weave_model.cpp` | `DSGB10_PF_WARM_TURN=1`은 cache hit 8,192토큰 이상, 신규 128~1,024토큰인 CED 요청과 디코드 하나가 겹치면 인코더를 7~10층씩 실행하고 replay를 한 번에 처리한다. TP4 fair weave와 Engram yield가 필요하며 추가 요청이 대기하면 기존 교대 간격을 사용한다. 기본값은 꺼짐이다. |
 | `14f11b8`, `7cccac2` | `engine/server/serve.cpp`, `weave.h`, `tests/weave_model.cpp` | TP4 fair weave와 Engram yield에서 선행 신규 입력이 8,192토큰 이상이고 첫 토큰 전에 16,384토큰 이상 신규 요청이 도착하면 레이어를 묶어 처리한다. 디코드와 프리필이 각 하나이고 추가 대기 요청이 없을 때만 적용한다. 기본값은 꺼짐이다. |
 | `feat(tp4): integrate upstream live KV and sparse image reuse` | `engine/common/frontend_protocol.h`, `frontend/src/protocol.rs`, `engine/model/prefill.cu` | 동적 KV와 세션 저장소를 공유하고 중첩 프리필 버퍼는 따로 유지한다. 이미지 생략 플래그는 기존 스케줄러 통계(32)와 겹치지 않도록 64를 사용한다. 엔진과 프런트엔드를 함께 업데이트한다. |
 | `perf(engine): budget extra solo decode steps during mixed TP4 prefill` | `ds41f-4xgx10-switchless/engine/server/serve.cpp`, `weave.h` | 단독 디코드가 프리필과 번갈아 실행될 때 시간 여유가 있는 차례에만 한 스텝을 추가한다. 반복 프리필 사이에도 디코드별 추가 시간 한도를 유지한다. [옵션과 검증](ds41f-4xgx10-switchless/docs/fair-weave.md) 참고. 기본값은 꺼짐이다. |
