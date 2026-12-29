@@ -21,7 +21,7 @@
 
 ### TP4 switchless 운영 레시피
 
-엔진 `388874a`에서 사용한 설정이다. `scripts/local.sh`에 아래 값을 지정하고 노드 주소, 경로, 인증 및 관측 설정은 각 환경에 맞게 관리한다. `ENGINE_EXTRA_ARGS`에 이미 다른 옵션이 있다면 중복 없이 합친다.
+엔진 `5f38885`에서 사용한 설정이다. `scripts/local.sh`에 아래 값을 지정하고 노드 주소, 경로, 인증 및 관측 설정은 각 환경에 맞게 관리한다. `ENGINE_EXTRA_ARGS`에 이미 다른 옵션이 있다면 중복 없이 합친다.
 
 ```bash
 HF_REVISION=1589ebaad349c28fa53ee02584ff0b48c1728522
@@ -41,6 +41,7 @@ ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_ENGRAM_YIELD=1"
 ENGINE_EXTRA_ARGS+=" --setenv DSGB10_ENGRAM_DECODE_FIRST=1"
 ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_NEST=1024"
 ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_WARM_TURN=1"
+ENGINE_EXTRA_ARGS+=" --setenv DSGB10_FORK_FALLBACK=1"
 ```
 
 `DRY_RUN=1 ./start-switchless.sh restart`로 인자를 확인한다. 유휴 시 paired 프리필은 최대 16,384행, 디코드 중에는 최대 8,192행을 처리한다. `PREFILL_ROWS`를 바꾸면 재기동 후 기존 KV 캐시를 재사용할 수 없다.
@@ -94,12 +95,15 @@ ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_WARM_TURN=1"
 | `035b46d` | 0 | 8.864초 | 327ms | 20.351초 | 40.6ms |
 | 저장 직후 재평가 `50110f7` | 16,384 | 6.453초 | 330ms | 19.100초 | 52.2ms |
 
-세 회차 모두 부모와 자식 및 후속 응답의 출력 해시가 일치했다. 자식의 첫 토큰은 27.2% 빨라졌지만 스트리밍 중 최대 수신 간격이 늘어 변경을 되돌렸다. 별도로 유휴 부모를 선택한 대조군에서는 양쪽 모두 16,384토큰을 재사용했고 평균 자식 TTFT는 각각 6.404초와 6.492초였다.
+세 회차 모두 부모와 자식 및 후속 응답의 출력 해시가 일치했다. 자식 TTFT는 27.2%, 전체 완료 시간은 6.1% 줄었다. 별도로 유휴 부모를 선택한 대조군에서는 양쪽 모두 16,384토큰을 재사용했고 평균 자식 TTFT는 각각 6.404초와 6.492초였다.
+
+자식의 최대 수신 간격 증가로 처음에는 원복했다. 이후 목표 TTFT 10% 이상 단축, 전체 완료 시간 악화 5% 이내, 최대 수신 간격 100ms 이내를 채택 기준으로 정했다. 후보의 두 조건 6회 전체 응답에서 가장 긴 수신 간격은 89.57ms였다. 이 기준을 충족한 변경을 `5f38885`로 재적용했다.
 
 ### upstream 대비 수정한 것
 
 | 커밋 | 파일 | 내용 |
 |---|---|---|
+| `5f38885` | `engine/server/serve.cpp` | 생성 중인 부모와 8,192토큰 이상을 공유한 텍스트 분기에서 처음 재사용량이 0이면 부모 KV를 저장한 직후 복원 지점을 다시 선택한다. |
 | 실험 (기본 꺼짐) | `engine/server/serve.cpp` | `DSGB10_FORK_FALLBACK=1`이면 부모 세션이 누락된 텍스트 요청에 한해 사용 중이지 않은 메모리 세션에서 8,192토큰 이상 재사용할 수 있는 지점을 찾는다. |
 | `388874a` | `engine/server/serve.cpp`, `weave.h`, `tests/weave_model.cpp` | `DSGB10_PF_WARM_TURN=1`은 cache hit 8,192토큰 이상, 신규 128~1,024토큰인 CED 요청과 디코드 하나가 겹치면 인코더를 7~10층씩 실행하고 replay를 한 번에 처리한다. TP4 fair weave와 Engram yield가 필요하며 추가 요청이 대기하면 기존 교대 간격을 사용한다. 기본값은 꺼짐이다. |
 | `14f11b8`, `7cccac2` | `engine/server/serve.cpp`, `weave.h`, `tests/weave_model.cpp` | TP4 fair weave와 Engram yield에서 선행 신규 입력이 8,192토큰 이상이고 첫 토큰 전에 16,384토큰 이상 신규 요청이 도착하면 레이어를 묶어 처리한다. 디코드와 프리필이 각 하나이고 추가 대기 요청이 없을 때만 적용한다. 기본값은 꺼짐이다. |
