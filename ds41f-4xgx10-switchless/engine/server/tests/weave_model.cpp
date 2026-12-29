@@ -339,6 +339,12 @@ static bool slice_boundaries() {
   if (slice_end(true, false, 13, 12288, 20, kMask) != 15) return false;
   if (slice_end(false, true, 20, 128, 40, kMask) != 30) return false;
   if (slice_end(false, true, 30, 128, 40, kMask) != 40) return false;
+  if (long_pair_end(1, 0, 20, 8, 8192, 8192, 16384, 0) != 8 ||
+      long_pair_end(17, 16, 20, 8, 8192, 8192, 16384, 8192) != 20 ||
+      long_pair_end(1, 0, 20, 8, 8192, 8191, 16384, 0) != 1 ||
+      long_pair_end(1, 0, 20, 8, 8192, 8192, 16383, 0) != 1 ||
+      long_pair_end(1, 0, 20, 8, 8192, 8192, 65536, 32768) != 1 ||
+      long_pair_end(1, 0, 20, 0, 8192, 8192, 16384, 0) != 1) return false;
   for (int rows : {1, 64, 512, 2048, 4096, 12288, 16384}) {
     int l = 0, iters = 0;
     while (l < 20) {

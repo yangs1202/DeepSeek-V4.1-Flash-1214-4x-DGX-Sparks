@@ -2060,6 +2060,16 @@ class Server {
                                                 weave::no_yield_layers(engram_yield(), kEngramNoYieldMask));
     const bool measure = !draining_stop && owner_.ced && !owner_.replay && !r.resume &&
                          owner_.rows >= 2048 && !rot_.empty() && fair_weave();
+    static const int long_layers = [] {
+      const char* value = std::getenv("DSGB10_PF_LONG_LAYERS");
+      return value ? std::atoi(value) : 0;
+    }();
+    if (long_layers > 1 && measure && engram_yield() && !owner_.cancelled && !owner_.pair &&
+        rot_.size() == 1 && reads_.size() == 1 && !pending_admission()) {
+      const Flight& d = rot_.front();
+      lend = weave::long_pair_end(lend, lbeg, owner_.end_layer, long_layers, owner_.rows,
+                                  int(d.rq.h.n_prompt) - d.q, r.n - r.q, owner_.pos - r.q);
+    }
     const bool aged = measure && r.idle_s - owner_.idle_before >= 2e-6 * pf_target_us();
     const bool tail = model::kRanks == 4 && pf_tail_pair_on() && owner_.split_replay && owner_.pos > r.q &&
                       weave::tail_rows(owner_.rows) && pf_deadline_on() && pf_due_first_on();
@@ -2070,7 +2080,7 @@ class Server {
       if (old > 0.0) {
         deadline_.pending = true;
         deadline_.oldest_enqueue_s = old;
-        if (join) {
+        if (join && lend == lbeg + 1) {
           const int normal = lend;
           lend = tail_end(normal, old, aged);
           if (lend > normal) ++tu.tail_pairs;  // exclude mandatory Engram pairs
