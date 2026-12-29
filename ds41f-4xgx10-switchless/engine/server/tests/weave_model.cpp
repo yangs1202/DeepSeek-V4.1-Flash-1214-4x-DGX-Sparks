@@ -339,6 +339,14 @@ static bool slice_boundaries() {
   if (slice_end(true, false, 13, 12288, 20, kMask) != 15) return false;
   if (slice_end(false, true, 20, 128, 40, kMask) != 30) return false;
   if (slice_end(false, true, 30, 128, 40, kMask) != 40) return false;
+  if (warm_end(7, 0, 20, 8192, 128, false) != 10 ||
+      warm_end(7, 0, 20, 8192, 512, false) != 10 ||
+      warm_end(4, 0, 20, 8192, 1024, false) != 7 ||
+      warm_end(18, 14, 20, 8192, 800, false) != 20 ||
+      warm_end(30, 20, 40, 8192, 512, true) != 40 ||
+      warm_end(30, 20, 40, 8191, 512, true) != 30 ||
+      warm_end(30, 20, 40, 8192, 1025, true) != 30 ||
+      warm_end(7, 0, 20, 8192, 127, false) != 7) return false;
   if (long_pair_end(1, 0, 20, 8, 8192, 8192, 16384, 0) != 8 ||
       long_pair_end(17, 16, 20, 8, 8192, 8192, 16384, 8192) != 20 ||
       long_pair_end(1, 0, 20, 8, 8192, 8191, 16384, 0) != 1 ||

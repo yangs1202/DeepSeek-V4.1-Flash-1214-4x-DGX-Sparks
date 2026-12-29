@@ -46,6 +46,14 @@ constexpr int slice_end(bool ced, bool replay, int begin, int rows, int end_laye
   return end;
 }
 
+// Keep the cached continuation's replay separate from the encoder, but
+// avoid a decode turn halfway through its 128 rows.
+constexpr int warm_end(int normal, int begin, int end, int cached, int fresh, bool replay) {
+  if (cached < 8192 || fresh < 128 || fresh > 1024) return normal;
+  if (replay) return end;
+  return std::max(normal, std::min(end, begin + (fresh <= 512 ? 10 : 7)));
+}
+
 // Group only the first 32K rows and any final partial chunk. A small tail
 // can run more layers for the same work without adding a long decode gap.
 constexpr int long_pair_end(int normal, int begin, int end, int layers, int rows,

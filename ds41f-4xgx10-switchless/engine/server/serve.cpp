@@ -2071,6 +2071,12 @@ class Server {
       lend = weave::long_pair_end(lend, lbeg, owner_.end_layer, long_layers, owner_.rows,
                                   int(d.rq.h.n_prompt) - d.q, r.n - r.q, owner_.pos - r.q);
     }
+    static const bool warm = std::getenv("DSGB10_PF_WARM_TURN") &&
+                             std::strcmp(std::getenv("DSGB10_PF_WARM_TURN"), "1") == 0;
+    if (warm && !draining_stop && owner_.ced && !r.resume && !r.owns_images &&
+        !owner_.cancelled && !owner_.pair && rot_.size() == 1 && reads_.size() == 1 &&
+        fair_weave() && engram_yield() && !pending_admission())
+      lend = weave::warm_end(lend, lbeg, owner_.end_layer, r.q, r.n - r.q, owner_.replay);
     const bool aged = measure && r.idle_s - owner_.idle_before >= 2e-6 * pf_target_us();
     const bool tail = model::kRanks == 4 && pf_tail_pair_on() && owner_.split_replay && owner_.pos > r.q &&
                       weave::tail_rows(owner_.rows) && pf_deadline_on() && pf_due_first_on();
