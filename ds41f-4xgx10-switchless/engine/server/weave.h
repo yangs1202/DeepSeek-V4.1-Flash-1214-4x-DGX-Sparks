@@ -46,13 +46,15 @@ constexpr int slice_end(bool ced, bool replay, int begin, int rows, int end_laye
   return end;
 }
 
-// Let two long arrivals share the encoder in larger slices. Limit the extra
-// decode delay to the first four full chunks, including for very long prompts.
+// Group only the first 32K rows and any final partial chunk. A small tail
+// can run more layers for the same work without adding a long decode gap.
 constexpr int long_pair_end(int normal, int begin, int end, int layers, int rows,
                             int decoding_new, int reading_new, int progress) {
-  if (layers <= 1 || rows > 8192 || decoding_new < 8192 || reading_new < 16384 || progress >= 32768)
+  if (layers <= 1 || rows > 8192 || decoding_new < 8192 || reading_new < 16384 ||
+      (progress >= 32768 && (rows > 4096 || reading_new - progress != rows)))
     return normal;
-  return std::max(normal, std::min(end, begin + std::min(layers, 10)));
+  const int width = rows <= 4096 ? 10 : std::min(layers, 10);
+  return std::max(normal, std::min(end, begin + width));
 }
 
 // DSGB10_PF_ENGRAM_YIELD (TP4 fair weave): the Engram layers yield like the others. A slice ending

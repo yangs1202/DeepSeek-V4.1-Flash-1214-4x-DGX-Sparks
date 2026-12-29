@@ -2064,8 +2064,9 @@ class Server {
       const char* value = std::getenv("DSGB10_PF_LONG_LAYERS");
       return value ? std::atoi(value) : 0;
     }();
-    if (long_layers > 1 && measure && engram_yield() && !owner_.cancelled && !owner_.pair &&
-        rot_.size() == 1 && reads_.size() == 1 && !pending_admission()) {
+    if (long_layers > 1 && !draining_stop && owner_.ced && !owner_.replay && !r.resume &&
+        !owner_.cancelled && !owner_.pair && rot_.size() == 1 && reads_.size() == 1 &&
+        fair_weave() && engram_yield() && !pending_admission() && f.rq.t_recv <= rot_.front().t_first) {
       const Flight& d = rot_.front();
       lend = weave::long_pair_end(lend, lbeg, owner_.end_layer, long_layers, owner_.rows,
                                   int(d.rq.h.n_prompt) - d.q, r.n - r.q, owner_.pos - r.q);
