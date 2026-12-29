@@ -968,7 +968,7 @@ class Server {
     s.enc_snaps.erase(std::remove_if(s.enc_snaps.begin(), s.enc_snaps.end(), gone), s.enc_snaps.end());
     if (!v.empty()) state(v);
   }
-  uint64_t resident_fork(const std::vector<int32_t>& prompt, const std::set<uint64_t>& keep) const {
+  uint64_t resident_fork(const std::vector<int32_t>& prompt, const std::set<uint64_t>& keep, int need) const {
     const int n = (int)prompt.size();
     int best = 8191;  // require at least one full 8K chunk saved
     uint64_t id = 0;
@@ -978,7 +978,8 @@ class Server {
       if (p <= best || m_.state_info(s.h).on_disk) continue;
       // An idle fixed slot can still hold a usable prefill window. The
       // ordinary fork path persists or transfers that slot after selection.
-      const int q = choose(s, false, p, n).q;
+      const bool live = s.slot >= 0 && !m_.kv_pool() && fits(s.slot, need);
+      const int q = choose(s, live, p, n).q;
       if (q > best) best = q, id = sid;
       if (best == n - 1) break;
     }
@@ -1677,8 +1678,9 @@ class Server {
     // borrow idle resident text snapshots, never unspill speculative candidates.
     static const bool fallback = std::getenv("DSGB10_FORK_FALLBACK") &&
                                  std::strcmp(std::getenv("DSGB10_FORK_FALLBACK"), "1") == 0;
+    const int need = need_clamped(f.rq);
     if (fallback && !resume && !src && h.base_session_id && f.rq.spans.empty() && n > 8192) {
-      uint64_t alt = resident_fork(prompt, keep);
+      uint64_t alt = resident_fork(prompt, keep, need);
       if (alt) {
         std::printf("serve: req %llu missing base %016llx, resident fallback %016llx\n",
                     (unsigned long long)h.req_id, (unsigned long long)src_id, (unsigned long long)alt);
@@ -1687,7 +1689,6 @@ class Server {
       }
     }
     // Check sparse-image availability before mutating any slot or KV reservation.
-    const int need = need_clamped(f.rq);
     const bool src_will_live =
         src && ((S && S->slot >= 0 && fits(S->slot, need)) ||
                 (!S && src->slot >= 0 && !m_.kv_pool() && !flying_.count(src_id) && fits(src->slot, need)));

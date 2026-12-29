@@ -37,12 +37,15 @@ struct Fixture {
   std::map<uint64_t, Entry> sess_;
   std::set<uint64_t> flying_;
   struct Store {
+    int kv_pool() const { return 0; }
     struct Info { bool on_disk; };
     Info state_info(int h) const { return {h == 4}; }
   } m_;
+  bool fits(int, int need) const { return need <= 20000; }
   struct Plan { int q; };
   Plan choose(const Entry& s, bool live, int p, int n) const {
-    assert(!live && p < n);
+    assert(p < n);
+    if (s.slot >= 0 && !live) return {0};
     return {std::min(p, s.h == 1 ? 8192 : 16384)};
   }
 ''' + source[fork:fork_end] + r'''
@@ -57,17 +60,18 @@ int main() {
   f.sess_[4] = {text, 4};
   f.sess_[5] = {text, 5};
   f.flying_.insert(5);
-  assert(f.resident_fork(text, {2}) == 0);
-  assert(f.resident_fork(text, {}) == 2);
+  assert(f.resident_fork(text, {2}, 20000) == 0);
+  assert(f.resident_fork(text, {}, 20001) == 0);
+  assert(f.resident_fork(text, {}, 20000) == 2);
   f.flying_.insert(2);
   f.sess_[1] = {text, 1};
-  assert(f.resident_fork(Tokens(8192, 1), {}) == 0);
-  assert(f.resident_fork(Tokens(8193, 1), {}) == 1);
+  assert(f.resident_fork(Tokens(8192, 1), {}, 8192) == 0);
+  assert(f.resident_fork(Tokens(8193, 1), {}, 8193) == 1);
   f.sess_[6] = {text, 6};
   f.sess_[6].hist[17000] = 2;
-  assert(f.resident_fork(text, {}) == 6);
+  assert(f.resident_fork(text, {}, 20000) == 6);
   f.sess_[6].hist[8100] = 2;
-  assert(f.resident_fork(text, {}) == 1);
+  assert(f.resident_fork(text, {}, 20000) == 1);
   int cases = 0;
   auto check = [&](const Tokens& a, const Tokens& b) {
     const auto first = std::mismatch(a.begin(), a.end(), b.begin(), b.end()).first;
