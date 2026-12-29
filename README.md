@@ -40,7 +40,6 @@ ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_SWA_COVER=1"
 ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_ENGRAM_YIELD=1"
 ENGINE_EXTRA_ARGS+=" --setenv DSGB10_ENGRAM_DECODE_FIRST=1"
 ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_NEST=1024"
-ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_LONG_LAYERS=7"
 ```
 
 `DRY_RUN=1 ./start-switchless.sh restart`로 인자를 확인한다. 유휴 시 paired 프리필은 최대 16,384행, 디코드 중에는 최대 8,192행을 처리한다. `PREFILL_ROWS`를 바꾸면 재기동 후 기존 KV 캐시를 재사용할 수 없다.
@@ -52,9 +51,9 @@ ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_LONG_LAYERS=7"
 | 엔진 | 선행 TTFT | 후속 TTFT | 선행 완료 | 두 요청 완료 |
 |---|---:|---:|---:|---:|
 | `8e4c203` | 1.119초 | 4.617초 | 2.997초 | 8.455초 |
-| `7cccac2` | 1.121초 | 4.082초 | 4.981초 | 8.186초 |
+| `7cccac2` + `DSGB10_PF_LONG_LAYERS=7` | 1.121초 | 4.082초 | 4.981초 | 8.186초 |
 
-후속 요청의 프리필을 더 길게 실행하므로 선행 응답의 스트리밍 간격이 늘어난다. 선행 요청 3건의 최대 프레임 간격은 81ms에서 238ms로 늘었다. 기존 교대 주기로 돌아가려면 `DSGB10_PF_LONG_LAYERS`를 제거하고 재기동한다.
+후속 요청의 프리필을 더 길게 실행하면서 선행 요청 3건의 최대 프레임 간격은 81ms에서 238ms로 늘었다. 도구 호출이 연속되는 세션의 완료 시간을 우선해 운영에서는 `DSGB10_PF_LONG_LAYERS`를 껐다.
 
 ### upstream 대비 수정한 것
 
