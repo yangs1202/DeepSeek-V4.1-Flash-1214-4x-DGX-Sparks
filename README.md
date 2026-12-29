@@ -69,6 +69,7 @@ ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_WARM_TURN=1"
 
 | 커밋 | 파일 | 내용 |
 |---|---|---|
+| 실험 (기본 꺼짐) | `engine/server/serve.cpp` | `DSGB10_FORK_FALLBACK=1`이면 부모 세션이 누락된 텍스트 요청에 한해 사용 중이지 않은 메모리 세션에서 8,192토큰 이상 재사용할 수 있는 지점을 찾는다. |
 | `388874a` | `engine/server/serve.cpp`, `weave.h`, `tests/weave_model.cpp` | `DSGB10_PF_WARM_TURN=1`은 cache hit 8,192토큰 이상, 신규 128~1,024토큰인 CED 요청과 디코드 하나가 겹치면 인코더를 7~10층씩 실행하고 replay를 한 번에 처리한다. TP4 fair weave와 Engram yield가 필요하며 추가 요청이 대기하면 기존 교대 간격을 사용한다. 기본값은 꺼짐이다. |
 | `14f11b8`, `7cccac2` | `engine/server/serve.cpp`, `weave.h`, `tests/weave_model.cpp` | TP4 fair weave와 Engram yield에서 선행 신규 입력이 8,192토큰 이상이고 첫 토큰 전에 16,384토큰 이상 신규 요청이 도착하면 레이어를 묶어 처리한다. 디코드와 프리필이 각 하나이고 추가 대기 요청이 없을 때만 적용한다. 기본값은 꺼짐이다. |
 | `feat(tp4): integrate upstream live KV and sparse image reuse` | `engine/common/frontend_protocol.h`, `frontend/src/protocol.rs`, `engine/model/prefill.cu` | 동적 KV와 세션 저장소를 공유하고 중첩 프리필 버퍼는 따로 유지한다. 이미지 생략 플래그는 기존 스케줄러 통계(32)와 겹치지 않도록 64를 사용한다. 엔진과 프런트엔드를 함께 업데이트한다. |

@@ -968,6 +968,21 @@ class Server {
     s.enc_snaps.erase(std::remove_if(s.enc_snaps.begin(), s.enc_snaps.end(), gone), s.enc_snaps.end());
     if (!v.empty()) state(v);
   }
+  uint64_t resident_fork(const std::vector<int32_t>& prompt) const {
+    const int n = (int)prompt.size();
+    int best = 8191;  // require at least one full 8K chunk saved
+    uint64_t id = 0;
+    for (const auto& [sid, s] : sess_) {
+      if (s.slot >= 0 || !s.img_spans.empty() || flying_.count(sid) || (int)s.hist.size() <= best) continue;
+      const int p = std::min(lcp(s.hist, prompt), n - 1);
+      if (p <= best || m_.state_info(s.h).on_disk) continue;
+      const int q = choose(s, false, p, n).q;
+      if (q > best) best = q, id = sid;
+      if (best == n - 1) break;
+    }
+    return id;
+  }
+
   // Sessions the store evicted to make room (an operation found its pool full) are gone here too.
   void forget_evicted() {
     for (const int h : m_.state_evicted())
@@ -1656,6 +1671,19 @@ class Server {
     Session* src = S;
     uint64_t src_id = h.session_id;
     if (!S && h.base_session_id) src = find(h.base_session_id), src_id = h.base_session_id;
+    // The front-end's persisted text index can outlive the engine's KV. Only
+    // borrow idle resident text snapshots, never unspill speculative candidates.
+    static const bool fallback = std::getenv("DSGB10_FORK_FALLBACK") &&
+                                 std::strcmp(std::getenv("DSGB10_FORK_FALLBACK"), "1") == 0;
+    if (fallback && !resume && !src && h.base_session_id && f.rq.spans.empty() && n > 8192) {
+      uint64_t alt = resident_fork(prompt);
+      if (alt) {
+        std::printf("serve: req %llu missing base %016llx, resident fallback %016llx\n",
+                    (unsigned long long)h.req_id, (unsigned long long)src_id, (unsigned long long)alt);
+        src = find(alt);
+        src_id = alt;
+      }
+    }
     // Check sparse-image availability before mutating any slot or KV reservation.
     const int need = need_clamped(f.rq);
     const bool src_will_live =
@@ -1708,7 +1736,7 @@ class Server {
       } else {
         const int k = S ? std::snprintf(from, sizeof from, "its own history: common prefix %d ids", p)
                         : std::snprintf(from, sizeof from, "a fork of %016llx: common prefix %d ids",
-                                        (unsigned long long)h.base_session_id, p);
+                                        (unsigned long long)src_id, p);
         if (pl.how == kCold && k > 0 && k < (int)sizeof from) {
           const int fr = first_restart(*src);
           if (fr < 0) std::snprintf(from + k, sizeof from - k, ", and it has no restart point");

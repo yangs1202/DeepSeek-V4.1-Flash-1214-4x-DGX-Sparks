@@ -8,24 +8,64 @@ ENGINE = Path(__file__).resolve().parents[2]
 
 
 def driver():
-    # Extract the two functions without pulling in the rest of the CUDA server.
+    # Extract prefix helpers without pulling in the rest of the CUDA server.
     source = (ENGINE / 'server/serve.cpp').read_text()
     start = source.index('int lcp(')
     end = source.index('\n}', start) + 2
     clamp = source.index('  static int clamp_image_prefix(')
     clamp_end = source.index('\n  }', clamp) + 4
+    fork = source.index('  uint64_t resident_fork(')
+    fork_end = source.index('\n  }', fork) + 4
     return '''
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <numeric>
+#include <map>
+#include <set>
 #include <vector>
 #include "common/frontend_protocol.h"
 ''' + source[start:end] + '\n' + source[clamp:clamp_end] + r'''
 
+struct Fixture {
+  struct Entry {
+    std::vector<int32_t> hist;
+    int h, slot = -1;
+    std::vector<int> img_spans;
+  };
+  std::map<uint64_t, Entry> sess_;
+  std::set<uint64_t> flying_;
+  struct Store {
+    struct Info { bool on_disk; };
+    Info state_info(int h) const { return {h == 4}; }
+  } m_;
+  struct Plan { int q; };
+  Plan choose(const Entry& s, bool live, int p, int n) const {
+    assert(!live && p < n);
+    return {std::min(p, s.h == 1 ? 8192 : 16384)};
+  }
+''' + source[fork:fork_end] + r'''
+};
+
 int main() {
   using Tokens = std::vector<int32_t>;
+  Fixture f;
+  Tokens text(20000, 1);
+  f.sess_[2] = {text, 2, 0};
+  f.sess_[3] = {text, 3, -1, {1}};
+  f.sess_[4] = {text, 4};
+  f.sess_[5] = {text, 5};
+  f.flying_.insert(5);
+  assert(f.resident_fork(text) == 0);
+  f.sess_[1] = {text, 1};
+  assert(f.resident_fork(Tokens(8192, 1)) == 0);
+  assert(f.resident_fork(Tokens(8193, 1)) == 1);
+  f.sess_[6] = {text, 6};
+  f.sess_[6].hist[17000] = 2;
+  assert(f.resident_fork(text) == 6);
+  f.sess_[6].hist[8100] = 2;
+  assert(f.resident_fork(text) == 1);
   int cases = 0;
   auto check = [&](const Tokens& a, const Tokens& b) {
     const auto first = std::mismatch(a.begin(), a.end(), b.begin(), b.end()).first;
