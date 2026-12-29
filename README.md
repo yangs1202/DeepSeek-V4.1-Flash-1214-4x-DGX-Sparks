@@ -21,7 +21,7 @@
 
 ### TP4 switchless 운영 레시피
 
-엔진 `8e4c203`에서 사용한 설정이다. `scripts/local.sh`에 아래 값을 지정하고 노드 주소, 경로, 인증 및 관측 설정은 각 환경에 맞게 관리한다. `ENGINE_EXTRA_ARGS`에 이미 다른 옵션이 있다면 중복 없이 합친다.
+엔진 `7cccac2`에서 사용한 설정이다. `scripts/local.sh`에 아래 값을 지정하고 노드 주소, 경로, 인증 및 관측 설정은 각 환경에 맞게 관리한다. `ENGINE_EXTRA_ARGS`에 이미 다른 옵션이 있다면 중복 없이 합친다.
 
 ```bash
 HF_REVISION=1589ebaad349c28fa53ee02584ff0b48c1728522
@@ -40,16 +40,27 @@ ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_SWA_COVER=1"
 ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_ENGRAM_YIELD=1"
 ENGINE_EXTRA_ARGS+=" --setenv DSGB10_ENGRAM_DECODE_FIRST=1"
 ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_NEST=1024"
+ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_LONG_LAYERS=7"
 ```
 
 `DRY_RUN=1 ./start-switchless.sh restart`로 인자를 확인한다. 유휴 시 paired 프리필은 최대 16,384행, 디코드 중에는 최대 8,192행을 처리한다. `PREFILL_ROWS`를 바꾸면 재기동 후 기존 KV 캐시를 재사용할 수 없다.
 
 엔진 `8e4c203`에서 신규 30,000토큰 요청 시작 800ms 뒤에 11토큰 요청을 보냈다. `PREFILL_ROWS`를 16,384에서 8,192로 줄이면 긴 프리필 중간에 후속 요청을 처리할 수 있다. 조건별 3회 평균으로 후속 요청의 첫 토큰 지연은 1,384ms에서 404ms로 줄었다. 단독 30,000토큰 프리필은 14,719에서 14,024 tok/s로 낮아졌고, 단독 512토큰 디코드(숫자 나열)는 237.8에서 238.1 tok/s로 측정됐다.
 
+신규 14,685토큰과 34,363토큰을 5ms 간격으로 보내고 각각 76토큰과 330토큰을 생성했다. 양쪽 모두 `PREFILL_ROWS=8192`, `SESSION_DISK=0`, temperature 0, thinking 비활성 상태에서 워밍업 후 3회 평균을 냈다. 완료 시간은 첫 요청 시작부터 측정했다.
+
+| 엔진 | 선행 TTFT | 후속 TTFT | 선행 완료 | 두 요청 완료 |
+|---|---:|---:|---:|---:|
+| `8e4c203` | 1.119초 | 4.617초 | 2.997초 | 8.455초 |
+| `7cccac2` | 1.121초 | 4.082초 | 4.981초 | 8.186초 |
+
+후속 요청의 프리필을 더 길게 실행하므로 선행 응답의 스트리밍 간격이 늘어난다. 선행 요청 3건의 최대 프레임 간격은 81ms에서 238ms로 늘었다. 기존 교대 주기로 돌아가려면 `DSGB10_PF_LONG_LAYERS`를 제거하고 재기동한다.
+
 ### upstream 대비 수정한 것
 
 | 커밋 | 파일 | 내용 |
 |---|---|---|
+| `14f11b8`, `7cccac2` | `engine/server/serve.cpp`, `weave.h`, `tests/weave_model.cpp` | TP4 fair weave와 Engram yield에서 선행 신규 입력이 8,192토큰 이상이고 첫 토큰 전에 16,384토큰 이상 신규 요청이 도착하면 레이어를 묶어 처리한다. 디코드와 프리필이 각 하나이고 추가 대기 요청이 없을 때만 적용한다. 기본값은 꺼짐이다. |
 | `feat(tp4): integrate upstream live KV and sparse image reuse` | `engine/common/frontend_protocol.h`, `frontend/src/protocol.rs`, `engine/model/prefill.cu` | 동적 KV와 세션 저장소를 공유하고 중첩 프리필 버퍼는 따로 유지한다. 이미지 생략 플래그는 기존 스케줄러 통계(32)와 겹치지 않도록 64를 사용한다. 엔진과 프런트엔드를 함께 업데이트한다. |
 | `perf(engine): budget extra solo decode steps during mixed TP4 prefill` | `ds41f-4xgx10-switchless/engine/server/serve.cpp`, `weave.h` | 단독 디코드가 프리필과 번갈아 실행될 때 시간 여유가 있는 차례에만 한 스텝을 추가한다. 반복 프리필 사이에도 디코드별 추가 시간 한도를 유지한다. [옵션과 검증](ds41f-4xgx10-switchless/docs/fair-weave.md) 참고. 기본값은 꺼짐이다. |
 | `fix(engine): report wide copy step timings and parse extended draft logs` | `ds41f-4xgx10-switchless/engine/server/serve.cpp`, `tools/stack4/stepms.py`, `bench/editbench.py`, `bench/multistream.py` | 단독 디코드에서 이미 측정한 8행 초과 복사 검증 단계의 GPU 시간도 출력한다. 기본 계측은 루프의 초기 단계와 마지막 단계를 제외한다. 분석 도구가 기존 로그와 6개 이상 후보 통계를 포함하는 확장 로그를 모두 읽도록 한다. 한 단계로 계획한 배치에서 재개 행 수 제한 전후를 기록하고, 한 단계 실행 시간과 여러 단계 사이의 간격을 나눠 집계한다. |
