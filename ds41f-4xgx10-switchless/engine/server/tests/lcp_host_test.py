@@ -57,15 +57,17 @@ int main() {
   f.sess_[4] = {text, 4};
   f.sess_[5] = {text, 5};
   f.flying_.insert(5);
-  assert(f.resident_fork(text) == 0);
+  assert(f.resident_fork(text, {2}) == 0);
+  assert(f.resident_fork(text, {}) == 2);
+  f.flying_.insert(2);
   f.sess_[1] = {text, 1};
-  assert(f.resident_fork(Tokens(8192, 1)) == 0);
-  assert(f.resident_fork(Tokens(8193, 1)) == 1);
+  assert(f.resident_fork(Tokens(8192, 1), {}) == 0);
+  assert(f.resident_fork(Tokens(8193, 1), {}) == 1);
   f.sess_[6] = {text, 6};
   f.sess_[6].hist[17000] = 2;
-  assert(f.resident_fork(text) == 6);
+  assert(f.resident_fork(text, {}) == 6);
   f.sess_[6].hist[8100] = 2;
-  assert(f.resident_fork(text) == 1);
+  assert(f.resident_fork(text, {}) == 1);
   int cases = 0;
   auto check = [&](const Tokens& a, const Tokens& b) {
     const auto first = std::mismatch(a.begin(), a.end(), b.begin(), b.end()).first;

@@ -968,14 +968,16 @@ class Server {
     s.enc_snaps.erase(std::remove_if(s.enc_snaps.begin(), s.enc_snaps.end(), gone), s.enc_snaps.end());
     if (!v.empty()) state(v);
   }
-  uint64_t resident_fork(const std::vector<int32_t>& prompt) const {
+  uint64_t resident_fork(const std::vector<int32_t>& prompt, const std::set<uint64_t>& keep) const {
     const int n = (int)prompt.size();
     int best = 8191;  // require at least one full 8K chunk saved
     uint64_t id = 0;
     for (const auto& [sid, s] : sess_) {
-      if (s.slot >= 0 || !s.img_spans.empty() || flying_.count(sid) || (int)s.hist.size() <= best) continue;
+      if (!s.img_spans.empty() || flying_.count(sid) || keep.count(sid) || (int)s.hist.size() <= best) continue;
       const int p = std::min(lcp(s.hist, prompt), n - 1);
       if (p <= best || m_.state_info(s.h).on_disk) continue;
+      // An idle fixed slot can still hold a usable prefill window. The
+      // ordinary fork path persists or transfers that slot after selection.
       const int q = choose(s, false, p, n).q;
       if (q > best) best = q, id = sid;
       if (best == n - 1) break;
@@ -1676,7 +1678,7 @@ class Server {
     static const bool fallback = std::getenv("DSGB10_FORK_FALLBACK") &&
                                  std::strcmp(std::getenv("DSGB10_FORK_FALLBACK"), "1") == 0;
     if (fallback && !resume && !src && h.base_session_id && f.rq.spans.empty() && n > 8192) {
-      uint64_t alt = resident_fork(prompt);
+      uint64_t alt = resident_fork(prompt, keep);
       if (alt) {
         std::printf("serve: req %llu missing base %016llx, resident fallback %016llx\n",
                     (unsigned long long)h.req_id, (unsigned long long)src_id, (unsigned long long)alt);
