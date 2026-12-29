@@ -29,7 +29,7 @@ MAX_CTX=1048576
 SLOTS=16
 BIG_SLOTS=16
 SESSION_MARGIN_GIB=4
-PREFILL_ROWS=16384
+PREFILL_ROWS=8192
 ENGINE_EXTRA_ARGS="--engram-cache-mib 2048 --weave-rows 8192"
 ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_TAIL_PAIR=1"
 ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_FAIR=1"
@@ -42,7 +42,9 @@ ENGINE_EXTRA_ARGS+=" --setenv DSGB10_ENGRAM_DECODE_FIRST=1"
 ENGINE_EXTRA_ARGS+=" --setenv DSGB10_PF_NEST=1024"
 ```
 
-`DRY_RUN=1 ./start-switchless.sh restart`로 인자를 확인한다. 유휴 시 paired 프리필은 최대 32,768행, 디코드 중에는 최대 8,192행을 처리한다. `PREFILL_ROWS`를 바꾸면 재기동 후 기존 KV 캐시를 재사용할 수 없다.
+`DRY_RUN=1 ./start-switchless.sh restart`로 인자를 확인한다. 유휴 시 paired 프리필은 최대 16,384행, 디코드 중에는 최대 8,192행을 처리한다. `PREFILL_ROWS`를 바꾸면 재기동 후 기존 KV 캐시를 재사용할 수 없다.
+
+엔진 `8e4c203`에서 신규 30,000토큰 요청 시작 800ms 뒤에 11토큰 요청을 보냈다. `PREFILL_ROWS`를 16,384에서 8,192로 줄이면 긴 프리필 중간에 후속 요청을 처리할 수 있다. 조건별 3회 평균으로 후속 요청의 첫 토큰 지연은 1,384ms에서 404ms로 줄었다. 단독 30,000토큰 프리필은 14,719에서 14,024 tok/s로 낮아졌고, 단독 512토큰 디코드(숫자 나열)는 237.8에서 238.1 tok/s로 측정됐다.
 
 ### upstream 대비 수정한 것
 
