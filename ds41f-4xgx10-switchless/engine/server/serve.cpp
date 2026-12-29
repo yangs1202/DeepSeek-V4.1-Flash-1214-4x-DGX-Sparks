@@ -1693,8 +1693,8 @@ class Server {
         src && ((S && S->slot >= 0 && fits(S->slot, need)) ||
                 (!S && src->slot >= 0 && !m_.kv_pool() && !flying_.count(src_id) && fits(src->slot, need)));
     const int p = src ? clamp_image_prefix(std::min(lcp(src->hist, prompt), n - 1), src->img_spans, f.rq.spans) : 0;
-    Plan pl = src ? choose(*src, src_will_live, p, n) : Plan{};
-    int q = pl.q;
+    const Plan pl = src ? choose(*src, src_will_live, p, n) : Plan{};
+    const int q = pl.q;
     if (f.rq.missing_image_rows(q)) {
       if (!resume) {
         std::printf("serve: req %llu images: sparse submit needs rows past reused %d, asking front-end\n",
@@ -1714,16 +1714,7 @@ class Server {
     if (s >= 0 && !fits(s, need)) persist_slot(s, true), s = -1;  // a small slot: the session moves to a big one
     if (!S && src && src->slot >= 0) {
       if (!m_.kv_pool() && !flying_.count(src_id) && fits(src->slot, need)) s = src->slot;
-      else {
-        persist_slot(src->slot, false);
-        // The first stored plan was capped by the pages saved before this
-        // fork. A busy parent keeps its live slot; only borrow saved pages.
-        if (!resume && p >= 8192 && q == 0 && flying_.count(src_id) &&
-            src->img_spans.empty() && f.rq.spans.empty()) {
-          pl = choose(*src, false, p, n);
-          q = pl.q;
-        }
-      }
+      else persist_slot(src->slot, false);
     }
     if (s < 0) s = pick_slot(keep, need);
     if (s < 0) die("serve: no slot for request %llu", (unsigned long long)h.req_id);  // admit() saw one
