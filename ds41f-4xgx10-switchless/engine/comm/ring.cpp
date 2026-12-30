@@ -543,6 +543,7 @@ struct Ring::Impl {
   uint8_t* base = nullptr;
 #if DSGB10_RANKS == 8
   bool single_rail = true;
+  uint32_t single_rail_max = 1024;
   Link links[kRanks][kDomains];
   int sockets[kRanks];
   int first_peer() const { return rank == 0 ? 1 : 0; }
@@ -567,6 +568,9 @@ struct Ring::Impl {
   } sb[2][33]{};
   uint64_t stat_arrival = 1, stat_fin = 1, stat_prev_last = 0, stat_last_print = 0, stat_printed_n = 0, stat_n = 0;
   int pending[kSlots]{};  // direct chain tails awaiting CQEs, proxy thread only
+#if DSGB10_RANKS == 8
+  int total_pending = 0;  // sum of pending[0..kSlots), proxy thread only (gates idle poll_mesh)
+#endif
   static void signal_send(ibv_send_wr& w, uint64_t seq) {
     w.send_flags |= IBV_SEND_SIGNALED;
     w.wr_id = wr_id(kWrDirect, seq);
@@ -837,7 +841,11 @@ const TraceRec* Ring::trace() const { return impl_->tr.empty() ? nullptr : impl_
 // count in the high bits so a legacy slot check also fails closed.
 void Ring::Impl::bootstrap() {
   sock_listen = tcp_listen(F->rank[rank].next_ip[0].c_str(), opt.port);
-  if (const char* v = std::getenv("DSGB10_TP8_SINGLE_RAIL")) single_rail = std::atoi(v) != 0;
+  if (const char* v = std::getenv("DSGB10_TP8_SINGLE_RAIL")) {
+    const int iv = std::atoi(v);
+    single_rail = iv != 0;
+    if (iv > 1) single_rail_max = (uint32_t)iv;
+  }
   const mesh::Hello hello{uint32_t(rank), uint32_t(L.cap), uint8_t(opt.direct),
                           mesh::features(host_bcast, single_rail, opt.server_config)};
   auto exchange = [&](int fd, int expected) {
@@ -1101,6 +1109,10 @@ int Ring::Impl::poll(Link& l) {
     uint64_t kind = wc[i].wr_id >> 56, seq = wc[i].wr_id & ((1ull << 56) - 1);
     if (kind == kWrDirect) {
       const int p = seq % kSlots;
+#if DSGB10_RANKS == 8
+      assert(total_pending > 0);
+      --total_pending;
+#endif
       if (--pending[p] == 0) {
         if (stats_s) sp[seq % 16].sent_ns = now_ns();
         __atomic_store_n(&flag(p, kSent)->seq, seq, __ATOMIC_RELEASE);
@@ -1348,8 +1360,9 @@ void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
   // A retry may poll any CQ, so account for every signalled tail before
   // issuing the first write. Even an empty segment sends its own flag.
   assert(!pending[slot]);
-  const auto plan = mesh::plan(op, n, single_rail);
+  const auto plan = mesh::plan(op, n, single_rail, single_rail_max);
   pending[slot] = plan.tails();
+  total_pending += plan.tails();
   const size_t src = L.src(slot, rank);
   for (int step = 1; step < kRanks; ++step) {
     const int peer = (rank + step) % kRanks;
@@ -1631,7 +1644,9 @@ void Ring::Impl::proxy_loop() {
       }
     }
 #if DSGB10_RANKS == 8
-    worked |= poll_mesh();
+    static const bool poll_gate =
+        !std::getenv("DSGB10_TP8_POLL_GATE") || std::atoi(std::getenv("DSGB10_TP8_POLL_GATE")) != 0;
+    if (!poll_gate || total_pending > 0) worked |= poll_mesh();
 #else
     if (!direct) {
       Flag* f = flag(next_relay_prev % kSlots, kFromNextA);

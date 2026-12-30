@@ -270,7 +270,7 @@ int main() {
       check(((m16 >> (spec_body(40) + 1)) & 1u) != 0, "batch_cost: TP=8 unlocks Rb=40 at S=16", 16);
       // v18 dynamic qualification check: before moe_init() publishes target64 cap, tp8_cost_v18 is inactive;
       // after publishing target64=true (when wide_exact selects moe_rows), Rb=64 unlocks cleanly at S=16.
-      check(sizeof(RankConfig) == 68, "v18: TP=8 RankConfig is 68 bytes", 0);
+      check(sizeof(RankConfig) == 72, "fork: TP=8 RankConfig is 72 bytes", 0);
       if (!std::getenv("DSGB10_V18") && !std::getenv("DSGB10_V17") && !std::getenv("DSGB10_TP8_COST_V18") &&
           !std::getenv("DSGB10_TP8_COST_V17") && !std::getenv("DSGB10_TP8_DOWN_RG64") &&
           !std::getenv("DSGB10_TP8_DOWN_RG56") && !std::getenv("DSGB10_DOWN_RG32") &&
@@ -295,11 +295,68 @@ int main() {
         }
         tp8_v18_cap_bits().store(0u, std::memory_order_release);
       }
+      if (!std::getenv("DSGB10_V18")) {
+        if (!std::getenv("DSGB10_TP8_PF_PAIR127"))
+          check((v18_config_flags() & (1u << 25)) != 0u, "v21: TP=8 enables PF_PAIR127 bit 25 by default", 0);
+        if (!std::getenv("DSGB10_TP8_PF_UNFUSE_2K"))
+          check((v18_config_flags() & (1u << 26)) != 0u, "v21: TP=8 enables PF_UNFUSE_2K bit 26 by default", 0);
+        if (!std::getenv("DSGB10_TP8_MOE9_M1"))
+          check((v18_config_flags() & (1u << 27)) != 0u, "v21: TP=8 enables MOE9_M1 bit 27 by default", 0);
+        if (!std::getenv("DSGB10_TP8_PF_TOA_A2A"))
+          check((v18_config_flags() & (1u << 28)) != 0u, "v22: TP=8 enables PF_TOA_A2A bit 28 by default", 0);
+        if (!std::getenv("DSGB10_TP8_PF_PACK4"))
+          check((v18_config_flags() & (1u << 30)) != 0u, "v22: TP=8 enables PF_PACK4 bit 30 by default", 0);
+        if (!std::getenv("DSGB10_TP8_UNFUSED_R5"))
+          check((v18_config_flags() & (1u << 31)) != 0u, "v22: TP=8 enables UNFUSED_R5 bit 31 by default", 0);
+        if (!std::getenv("DSGB10_TP8_COST_V23") && !std::getenv("DSGB10_TP8_COST_V20") &&
+            !std::getenv("DSGB10_TP8_UNFUSED_R5"))
+          check((v18_config_flags() & (1u << 15)) != 0u, "v23: TP=8 enables COST_V23 bit 15 by default", 0);
+        if (!std::getenv("DSGB10_TP8_PF_PACK_HEAD"))
+          check((v18_config_flags() & (1u << 22)) != 0u, "v23: TP=8 enables PF_PACK_HEAD bit 22 by default", 0);
+        if (!std::getenv("DSGB10_TP8_PF_ACCEPT_BATCH"))
+          check((v18_config_flags() & (1u << 29)) != 0u, "v23: TP=8 enables PF_ACCEPT_BATCH bit 29 by default", 0);
+        if (!std::getenv("DSGB10_TP8_PF_SMALL_OPT"))
+          check((v18_config_flags() & (1u << 12)) != 0u, "v24: TP=8 enables PF_SMALL_OPT bit 12 by default", 0);
+        for (int m = 1; m <= 65; ++m) {
+          const int q = model::detail::q_rows_small(m);
+          check(q >= 2 && (q & 1) == 0 && kRanks * q >= m, "v24: q_rows_small valid & 2-aligned", m);
+          if (m >= 64) check(q == model::detail::q_rows(m), "v24: q_rows_small matches q_rows for M>=64", m);
+        }
+        for (int S = 1; S <= 4; ++S) {
+          const uint32_t* row = kBatchCostUsTp8V23Low[S];
+          for (int b = 2; b < kBatchCostBuckets; ++b)
+            check(row[b] >= row[b - 1] && row[b] > 0, "v23: monotonic positive V23Low row", S * 100 + b);
+        }
+      }
     } else {
-      check(sizeof(RankConfig) == 68, "v18: TP=4 RankConfig is 68 bytes", 0);
-      constexpr uint32_t kTp8OnlyV18Mask = (1u << 9) | (1u << 11) | (1u << 13) | (1u << 14);
+      check(sizeof(RankConfig) == 72, "fork: TP=4 RankConfig is 72 bytes", 0);
+      constexpr uint32_t kTp8OnlyV18Mask = (1u << 9) | (1u << 11) | (1u << 13) | (1u << 14) | (1u << 15) |
+                                           (1u << 16) | (1u << 19) | (1u << 23) | (1u << 26) | (1u << 27);
       check((v18_config_flags() & kTp8OnlyV18Mask) == 0u, "v18: TP=4 clears TP=8-only v18_flags bits", 0);
       if (!std::getenv("DSGB10_V18")) {
+        if (!std::getenv("DSGB10_PF_SMALL_OPT"))
+          check((v18_config_flags() & (1u << 12)) != 0u, "v24: TP=4 enables PF_SMALL_OPT bit 12 by default", 0);
+        if (!std::getenv("DSGB10_PF_AB_2K"))
+          check((v18_config_flags() & (1u << 21)) != 0u, "v20: TP=4 enables PF_AB_2K bit 21 by default", 0);
+        if (!std::getenv("DSGB10_PF_PACK_HEAD"))
+          check((v18_config_flags() & (1u << 22)) != 0u, "v23: TP=4 enables PF_PACK_HEAD bit 22 by default", 0);
+        if (!std::getenv("DSGB10_GUMBEL_V20"))
+          check((v18_config_flags() & (1u << 24)) != 0u, "v20: TP=4 enables GUMBEL_V20 bit 24 by default", 0);
+        if (!std::getenv("DSGB10_PF_PAIR127"))
+          check((v18_config_flags() & (1u << 25)) != 0u, "v21: TP=4 enables PF_PAIR127 bit 25 by default", 0);
+        if (!std::getenv("DSGB10_PF_TOA_A2A"))
+          check((v18_config_flags() & (1u << 28)) != 0u, "v22: TP=4 enables PF_TOA_A2A bit 28 by default", 0);
+        if (!std::getenv("DSGB10_PF_ACCEPT_BATCH"))
+          check((v18_config_flags() & (1u << 29)) != 0u, "v23: TP=4 enables PF_ACCEPT_BATCH bit 29 by default", 0);
+        if (!std::getenv("DSGB10_PF_PACK4"))
+          check((v18_config_flags() & (1u << 30)) != 0u, "v22: TP=4 enables PF_PACK4 bit 30 by default", 0);
+        if (!std::getenv("DSGB10_UNFUSED_R5"))
+          check((v18_config_flags() & (1u << 31)) != 0u, "v22: TP=4 enables UNFUSED_R5 bit 31 by default", 0);
+        for (int m = 1; m <= 65; ++m) {
+          const int q = model::detail::q_rows_small(m);
+          check(q >= 2 && (q & 1) == 0 && kRanks * q >= m, "v24: TP=4 q_rows_small valid & 2-aligned", m);
+          if (m >= 64) check(q == model::detail::q_rows(m), "v24: TP=4 q_rows_small matches q_rows for M>=64", m);
+        }
         if (!std::getenv("DSGB10_PF_CED_A2A"))
           check((v17_config_flags() & (1u << 2)) != 0u, "v17: TP=4 enables CED A2A bit 2 by default", 0);
         if (!std::getenv("DSGB10_PF_LOCAL_WOB"))

@@ -15,8 +15,8 @@ constexpr int kHcRows = 8;     // rows per CTA
 
 // partial[chunk][r][0..23] = fn[o][cols] . x[r][cols], partial[chunk][r][24] = sum x^2, over this
 // CTA's 512 columns of [k0, k1). Warp w handles outputs 3w..3w+2; lane l columns l + 32j.
-__global__ void __launch_bounds__(256) hc_partial_kernel(const uint16_t* x, int rows, const float* fn, int k0, int k1,
-                                                         float* chunks) {
+__global__ void __launch_bounds__(256, 5) hc_partial_kernel(const uint16_t* x, int rows, const float* fn, int k0, int k1,
+                                                            float* chunks) {
   __shared__ __align__(16) float xs[kHcRows][kHcChunk];
   int chunk = blockIdx.x, r0 = blockIdx.y * kHcRows, nr = min(kHcRows, rows - r0);
   int c0 = k0 + chunk * kHcChunk, nc = min(kHcChunk, k1 - c0);

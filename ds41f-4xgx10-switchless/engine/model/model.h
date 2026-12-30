@@ -57,8 +57,9 @@ struct RankConfig {
   uint32_t ag_piece = 0;
   uint32_t v17_flags = 0;
   uint32_t v18_flags = 0;
+  uint32_t fork_flags = 0;  // fork_config_flags (v18_flags.h)
 };
-static_assert(sizeof(RankConfig) == 68, "RankConfig must have no padding");
+static_assert(sizeof(RankConfig) == 72, "RankConfig must have no padding");
 static_assert(offsetof(RankConfig, v18_flags) == 64, "RankConfig::v18_flags offset");
 static_assert(offsetof(RankConfig, pf_segment) == 44, "RankConfig::pf_segment offset");
 static_assert(offsetof(RankConfig, verified_publish) == 48, "RankConfig::verified_publish offset");
@@ -346,9 +347,19 @@ class Model {
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
                    bool ced = false, int lbeg = 0, int lend = 0);
   // Two-session segmented cold exact prefill (DSGB10_PF_SEGMENT=2): both segments start at pos 0,
-  // 9 <= M0, M1 <= 63, M0 + M1 <= 126, distinct slots/handles, no CED/replay/images/snapshots.
+  // 9 <= M0, M1 <= 63 (TP=8: <= 127), distinct slots/handles, no CED/replay/images/snapshots.
+  static constexpr int kMaxPackSegs = 4;
+  struct PackSeg {
+    int slot = -1;
+    int rows = 0;
+    int handle = -1;
+    const Sampling* sp = nullptr;
+  };
   void prefill_pair(int slot0, int M0, int handle0, const Sampling* sp0, int slot1, int M1, int handle1,
-                    const Sampling* sp1, int lbeg, int lend, uint64_t* out0, uint64_t* out1);
+                    const Sampling* sp1, int lbeg, int lend, uint64_t* out0, uint64_t* out1,
+                    int* out_row0 = nullptr, int* out_row1 = nullptr);
+  // Multi-session segmented cold exact prefill (2..4 segments on TP=8, 2 segments on TP=4).
+  void prefill_pack(const PackSeg* segs, int nseg, int lbeg, int lend, uint64_t* outs, int* out_rows = nullptr);
   // Standalone CED decoder replay over [P - 128, P) + head + sample + DSpark accept, using the layer-20
   // rows already kept by the encoder phase ending at P (p.ced_end == P). Zero extra VRAM.
   uint64_t prefill_ced_replay(int P, const Sampling& sp, int handle = -1, const std::vector<int>& snaps = {},
@@ -486,7 +497,7 @@ bool pf_engram_yield();
 // DSGB10_PF_NEST=N (TP4 only; 0 or unset: off): rank 0 may set a long CED chunk aside at a layer
 // boundary and run a read of at most N new rows first, in a second set of prefill buffers
 // (Model::prefill_side). N is a multiple of 128, 128..2048. Startup compares it across ranks
-// (RankConfig::v18_flags bits 20-24).
+// (RankConfig::fork_flags bits 1-5).
 int pf_nest_rows();
 
 }  // namespace model

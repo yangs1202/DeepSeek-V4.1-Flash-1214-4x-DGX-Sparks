@@ -131,6 +131,11 @@ fi
 # --- Operations -------------------------------------------------------------------------------------------------------
 : "${DRY_RUN:=0}"
 : "${REBUILD:=0}"                   # 1 = force rebuild of engine and frontend binaries
+: "${INSTALL_CUDA_135:=0}"          # 1 = install cuda-toolkit-13-5 side-by-side on rank 0 if missing (driver untouched)
+if [[ "$INSTALL_CUDA_135" != 0 && "$INSTALL_CUDA_135" != 1 ]]; then
+  printf '[E_CONFIG] INSTALL_CUDA_135 must be 0 or 1 (got: %s)\n' "$INSTALL_CUDA_135" >&2
+  exit 1
+fi
 : "${AUTO_DOWNLOAD:=1}"             # 1 = auto-download, convert, and distribute 1214 weights if missing
 : "${FORCE_PREPARE:=0}"             # 1 = force re-conversion even if rank files already exist
 : "${SKIP_SMOKE:=0}"

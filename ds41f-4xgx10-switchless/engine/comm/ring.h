@@ -51,7 +51,8 @@ constexpr int kSendLag = kSlots - kDmrDepth;  // wait_all(s) also retires local 
 
 // Both 12-byte hellos reserve bits 2..7 of the flags byte for the server's
 // startup protocol. Zero denotes legacy peers and transport-only tools.
-constexpr uint8_t kServerProtocol = kRanks == 8 ? 7 : 6;
+// + 32: this fork's RankConfig and Cmd differ from upstream's, so a mixed set of ranks fails at the hello.
+constexpr uint8_t kServerProtocol = (kRanks == 8 ? 8 : 7) + 32;
 static_assert(kServerProtocol > 0 && kServerProtocol < 64);
 constexpr uint8_t hello_flags(bool bit0, bool bit1, bool server) {
   return uint8_t(bit0) | (bit1 ? 2 : 0) | (server ? kServerProtocol << 2 : 0);
@@ -61,8 +62,9 @@ constexpr uint8_t hello_flags(bool bit0, bool bit1, bool server) {
 namespace mesh {
 // Same 12-byte prefix as the ring. On GB10 (little-endian) the high
 // byte of the old slot field now carries the rank count.
-// Bit 0 retains the broadcast setting. Bit 1 negotiates the fixed 1 KiB
-// paired-flag protocol, so a split-only peer rejects it at bootstrap.
+// Bit 0 retains the broadcast setting. Bit 1 negotiates the paired-flag
+// single-rail protocol (configurable byte threshold, default 1 KiB), so a
+// split-only peer rejects it at bootstrap.
 constexpr uint8_t features(bool broadcast, bool single_rail, bool server = false) {
   return hello_flags(broadcast, single_rail, server);
 }
@@ -108,9 +110,9 @@ struct PostPlan {
     return {op == kOpReduceScatter ? peer * len : 0, len};
   }
 };
-constexpr PostPlan plan(uint32_t op, uint32_t bytes, bool single_rail) {
+constexpr PostPlan plan(uint32_t op, uint32_t bytes, bool single_rail, uint32_t single_rail_max = 1024) {
   const uint32_t len = op == kOpReduceScatter ? bytes / kRanks : bytes;
-  return {op, bytes, single_rail && len <= 1024};
+  return {op, bytes, single_rail && len <= single_rail_max};
 }
 }  // namespace mesh
 #endif

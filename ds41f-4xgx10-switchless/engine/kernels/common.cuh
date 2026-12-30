@@ -35,6 +35,16 @@ __device__ __forceinline__ void mma_e4m3_e2m1(float d[4], uint32_t a0, uint32_t 
 
 // Same with hardware byte_id selectors for packed 4-byte ue8m0 scales (zero shift/mask per MMA).
 template <uint16_t BID_A, uint16_t BID_B>
+__device__ __forceinline__ void mma_e4m3_e4m3_bid(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                  uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+  asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "h"(BID_A), "h"((uint16_t)0),
+        "r"(sfb), "h"(BID_B), "h"((uint16_t)0));
+}
+
+template <uint16_t BID_A, uint16_t BID_B>
 __device__ __forceinline__ void mma_e4m3_e2m1_bid(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                   uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
   asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "

@@ -21,6 +21,13 @@ load_config() {
     DSGB10_TP4_DOWN_RG64 DSGB10_TP4_DRAFT_RG64 DSGB10_TP4_DRAFT_RG64_REG
     DSGB10_TP8_DOWN_RG64 DSGB10_TP8_DRAFT_RG64 DSGB10_TP8_DRAFT_RG64_REG DSGB10_TP8_COST_V18
     DSGB10_TP8_DMR_DISCARD DSGB10_TP8_DMR_EF5 DSGB10_TP8_AR_WIDE_V18
+    DSGB10_TP8_PF_M16 DSGB10_TP8_COST_V19 DSGB10_MARKOV_PKT
+    DSGB10_TP8_PF_AB_2K DSGB10_TP8_COST_V20 DSGB10_TP8_GUMBEL_V20
+    DSGB10_TP8_PF_PAIR127 DSGB10_TP8_PF_COALESCE_US DSGB10_TP8_PF_UNFUSE_2K DSGB10_TP8_MOE9_M1
+    DSGB10_TP8_PF_TOA_A2A DSGB10_TP8_PF_PACK4 DSGB10_TP8_PF_BURST_US DSGB10_TP8_POLL_GATE DSGB10_TP8_UNFUSED_R5
+    DSGB10_TP8_COST_V23 DSGB10_TP8_PF_ACCEPT_BATCH DSGB10_TP8_PF_PACK_HEAD DSGB10_TP8_PF_SMALL_OPT
+    DSGB10_PF_AB_2K DSGB10_GUMBEL_V20 DSGB10_PF_PAIR127 DSGB10_PF_COALESCE_US DSGB10_PF_TOA_A2A
+    DSGB10_PF_PACK4 DSGB10_PF_BURST_US DSGB10_UNFUSED_R5 DSGB10_PF_ACCEPT_BATCH DSGB10_PF_PACK_HEAD DSGB10_PF_SMALL_OPT
     DSGB10_TP8_PAIR_COST DSGB10_TP8_COST_V17 DSGB10_L2PF DSGB10_DRAFT_MAXB DSGB10_DOWN_RG32
     DSGB10_AR_FUSE_RS DSGB10_AR_BULK DSGB10_DRAFT_AR_BULK DSGB10_TP8_MOE9 DSGB10_PF_W2_P24A
     DSGB10_TP8_SINGLE_RAIL DSGB10_ENGRAM_RAM PREFILL_ROWS DSGB10_PF_DMR_RSB DSGB10_PF_UP96 DSGB10_PF_LDSM_A
@@ -28,7 +35,7 @@ load_config() {
     DSGB10_PF_WOA_FP8 DSGB10_PF_WOA_PQ DSGB10_PF_ATTN64 DSGB10_PF_SUM4_FUSE
     DSGB10_PF_SWA_BOUNDARY_AG DSGB10_TP8_COST DSGB10_WIDE_S DSGB10_WIDE_SMIN DSGB10_PAUSE_DRAIN
     DSGB10_DSPARK_SKIP_ZERO DSGB10_BATCH_MAX_STEP_US DSGB10_EXACT_SOLO DSGB10_COPY_N0
-    DSGB10_CF_GUMBEL_MLP DSGB10_PF_PROFILE
+    DSGB10_CF_GUMBEL_MLP DSGB10_PF_PROFILE DSGB10_GREEN_CTX
     FABRIC_MODE NEXT_DEV0 NEXT_DEV1 PREV_DEV0 PREV_DEV1 GID_INDEX
     DERISKED HF_REPO HF_REVISION MODEL_NAME CHECKPOINT_DIR WEIGHTS_SUBDIR FLEET_FILE
     PORT API_KEY_FILE LISTEN_ADDRS MAX_CTX MAX_TOKENS SLOTS BIG_SLOTS ENCODING PREDICTION THINKING
@@ -39,7 +46,7 @@ load_config() {
     MEMORY_GUARD MEMORY_GUARD_WARN_MIB MEMORY_GUARD_PROTECT_MIB MEMORY_GUARD_DRAIN_MIB MEMORY_GUARD_CRITICAL_MIB
     MEMORY_GUARD_HYSTERESIS_MIB MEMORY_GUARD_RECOVER_S
     OEA NON_BOS_GUARD END_EARLY LOW_POWER_WAITS COPY_DRAFTS GSAMPLE GCOUPLE CF_MLP_FILE ENGINE_EXTRA_ARGS FRONT_EXTRA_ARGS
-    DRY_RUN REBUILD AUTO_DOWNLOAD FORCE_PREPARE SKIP_SMOKE LOG_KEEP LOG_ARCHIVE_DIR
+    DRY_RUN REBUILD INSTALL_CUDA_135 AUTO_DOWNLOAD FORCE_PREPARE SKIP_SMOKE LOG_KEEP LOG_ARCHIVE_DIR
   )
   local -A exported=()
   local v
@@ -292,19 +299,76 @@ primary_lan_addr() {
   printf '127.0.0.1\n'
 }
 
+detect_cuda_nvcc() {
+  local cuda135="${CUDA_135_NVCC:-/usr/local/cuda-13.5/bin/nvcc}"
+  if [[ -x "$cuda135" ]]; then
+    printf '%s\n' "$cuda135"
+  elif [[ -x /usr/local/cuda/bin/nvcc ]]; then
+    printf '%s\n' "/usr/local/cuda/bin/nvcc"
+  elif [[ -x /usr/local/cuda-13.0/bin/nvcc ]]; then
+    printf '%s\n' "/usr/local/cuda-13.0/bin/nvcc"
+  elif command -v nvcc >/dev/null 2>&1; then
+    command -v nvcc
+  fi
+}
+
+ensure_cuda_135() {
+  CUDA_135_JUST_INSTALLED=0
+  local want="${INSTALL_CUDA_135:-0}"
+  [[ "$want" == 0 || "$want" == 1 ]] || fail E_CONFIG "INSTALL_CUDA_135 must be 0 or 1 (got: $want)"
+  [[ "$want" == 1 ]] || return 0
+
+  local cuda135_nvcc="${CUDA_135_NVCC:-/usr/local/cuda-13.5/bin/nvcc}"
+  if [[ -x "$cuda135_nvcc" ]]; then
+    log "CUDA 13.5 already installed at ${cuda135_nvcc%/bin/nvcc}; skipping install."
+    return 0
+  fi
+
+  command -v apt-get >/dev/null 2>&1 \
+    || fail E_DEPS "INSTALL_CUDA_135=1 requires apt-get (Ubuntu/Debian)."
+  command -v apt-cache >/dev/null 2>&1 \
+    || fail E_DEPS "INSTALL_CUDA_135=1 requires apt-cache (Ubuntu/Debian)."
+
+  local apt_prefix=()
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    command -v sudo >/dev/null 2>&1 \
+      || fail E_DEPS "INSTALL_CUDA_135=1 requires root privileges or sudo."
+    apt_prefix=(sudo)
+  fi
+
+  log "INSTALL_CUDA_135=1: installing cuda-toolkit-13-5 side-by-side on rank 0 (NVIDIA GPU driver will not be modified)..."
+  "${apt_prefix[@]}" apt-get update -qq \
+    || fail E_DEPS "apt-get update failed while preparing to install cuda-toolkit-13-5."
+  if ! apt-cache show cuda-toolkit-13-5 >/dev/null 2>&1; then
+    fail E_DEPS "Package cuda-toolkit-13-5 not found in configured apt repositories. Enable NVIDIA's Ubuntu 24.04 SBSA CUDA repo (https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/) and retry."
+  fi
+  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cuda-toolkit-13-5 \
+    || fail E_DEPS "Failed to install cuda-toolkit-13-5."
+  [[ -x "$cuda135_nvcc" ]] \
+    || fail E_DEPS "cuda-toolkit-13-5 installed, but $cuda135_nvcc is missing or not executable."
+  CUDA_135_JUST_INSTALLED=1
+  log "CUDA 13.5 installed at ${cuda135_nvcc%/bin/nvcc} (engine build will use it automatically; workers do not need CUDA 13.5 installed)."
+}
+
 ensure_built() {
+  ensure_cuda_135
   local eng_bin="$ENGINE_DIR/$ENGINE_BUILD_DIR/server/dsgb10_rank"
   # prepare-weights.sh copies dsw_load to every Spark. A tree built before it was a target below has the engine only.
   local load_bin="$ENGINE_DIR/$ENGINE_BUILD_DIR/weights/dsw_load"
   local cache="$ENGINE_DIR/$ENGINE_BUILD_DIR/CMakeCache.txt"
   local front_bin="$ENGINE_DIR/frontend/target/release/dsfront"
-  local need_eng=0 need_front=0
-  if [[ "$REBUILD" == 1 || ! -x "$eng_bin" || ! -x "$load_bin" ]]; then
+  local cuda135_nvcc="${CUDA_135_NVCC:-/usr/local/cuda-13.5/bin/nvcc}"
+  local need_eng=0 need_front=0 clear_cmake_cache=0
+  if [[ "$REBUILD" == 1 || "${CUDA_135_JUST_INSTALLED:-0}" == 1 || ! -x "$eng_bin" || ! -x "$load_bin" ]]; then
     need_eng=1
   elif [[ "$TP_RANKS" == 8 || -f "$cache" ]] && ! grep -qs "^DSGB10_RANKS:STRING=$TP_RANKS$" "$cache"; then
     need_eng=1
   elif [[ -n "$(find "$ENGINE_DIR/engine" -maxdepth 3 -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.cpp' -o -name '*.h' -o -name 'CMakeLists.txt' \) -newer "$eng_bin" -print -quit 2>/dev/null)" ]]; then
     need_eng=1
+  fi
+  if [[ -f "$cache" && -x "$cuda135_nvcc" ]] && ! grep -qs "^CUDA_cudart_static_LIBRARY:FILEPATH=/usr/local/cuda-13\.5/" "$cache"; then
+    need_eng=1
+    clear_cmake_cache=1
   fi
   if [[ "$REBUILD" == 1 || ! -x "$front_bin" ]]; then
     need_front=1
@@ -312,6 +376,13 @@ ensure_built() {
     need_front=1
   fi
   if [[ "$need_eng" == 1 ]]; then
+    if [[ "$clear_cmake_cache" == 1 ]]; then
+      log "Switching CMake CUDA compiler cache to CUDA 13.5..."
+      rm -rf "$ENGINE_DIR/$ENGINE_BUILD_DIR/CMakeCache.txt" "$ENGINE_DIR/$ENGINE_BUILD_DIR/CMakeFiles"
+    fi
+    if [[ ! -x "$cuda135_nvcc" ]]; then
+      log "CUDA 13.5 not found; building with existing CUDA toolkit ($(detect_cuda_nvcc || echo auto)). Pass --install-cuda-13-5 or INSTALL_CUDA_135=1 to install cuda-toolkit-13-5 side-by-side."
+    fi
     log "Building C++/CUDA engine (sm_121a)..."
     (cd "$ENGINE_DIR" && cmake -S engine -B "$ENGINE_BUILD_DIR" -DDSGB10_RANKS="$TP_RANKS" && cmake --build "$ENGINE_BUILD_DIR" -j4 --target dsgb10_rank dsw_convert engram_pack dsw_verify dsw_load)
   fi
@@ -732,6 +803,12 @@ build_service_env() {
     if [[ "$v18_enabled" == 1 && -z ${DSGB10_CF_GUMBEL_MLP:-} ]]; then
       eargs+=" --setenv DSGB10_CF_GUMBEL_MLP=1"
     fi
+    if [[ "$v18_enabled" == 1 && -z ${DSGB10_TP8_SINGLE_RAIL:-} ]]; then
+      eargs+=" --setenv DSGB10_TP8_SINGLE_RAIL=8192"
+    fi
+    if [[ "$v18_enabled" == 1 && -z ${DSGB10_MARKOV_PKT:-} ]]; then
+      eargs+=" --setenv DSGB10_MARKOV_PKT=1"
+    fi
     for knob in DSGB10_V17 DSGB10_V18 DSGB10_TP8_W2_PACK288 DSGB10_TP8_PF_UP9 DSGB10_TP8_CED_A2A \
                 DSGB10_TP8_DOWN_RG56 DSGB10_TP8_PAIR_COST DSGB10_TP8_COST_V17 \
                 DSGB10_TP8_PF_LOCAL_WOB DSGB10_TP8_PF_LOCAL_WOB256 DSGB10_TP8_PF_TOA_XPOSE \
@@ -739,7 +816,17 @@ build_service_env() {
                 DSGB10_TP8_DOWN_RG64 DSGB10_TP8_DRAFT_RG64 DSGB10_TP8_DRAFT_RG64_REG DSGB10_TP8_COST_V18 \
                 DSGB10_TP8_DMR_DISCARD DSGB10_TP8_DMR_EF5 DSGB10_TP8_AR_WIDE_V18 \
                 DSGB10_TP8_MOE9 DSGB10_PF_W2_P24A DSGB10_TP8_SINGLE_RAIL \
-                DSGB10_PF_UP96 DSGB10_PF_LDSM_A DSGB10_PF_SWA_BOUNDARY_AG; do
+                DSGB10_PF_UP96 DSGB10_PF_LDSM_A DSGB10_PF_SWA_BOUNDARY_AG \
+                DSGB10_PF_AB_RAGGED DSGB10_PF_PAIRED DSGB10_PF_PAIRED_SH_SIDE DSGB10_PF_PAIRED_ASYNC_AG0 \
+                DSGB10_PF_L2_PERSIST_MIB DSGB10_PF_L2_MISS_NORM DSGB10_PF_MHC_PERS DSGB10_PF_IDX_HIST \
+                DSGB10_TP8_PF_M16 DSGB10_TP8_COST_V19 DSGB10_MARKOV_PKT \
+                DSGB10_TP8_PF_AB_2K DSGB10_TP8_COST_V20 DSGB10_TP8_GUMBEL_V20 \
+                DSGB10_TP8_PF_PAIR127 DSGB10_TP8_PF_COALESCE_US \
+                DSGB10_TP8_PF_UNFUSE_2K DSGB10_TP8_MOE9_M1 \
+                DSGB10_TP8_PF_TOA_A2A DSGB10_TP8_PF_PACK4 DSGB10_TP8_PF_BURST_US \
+                DSGB10_TP8_POLL_GATE DSGB10_TP8_UNFUSED_R5 \
+                DSGB10_TP8_COST_V23 DSGB10_TP8_PF_ACCEPT_BATCH DSGB10_TP8_PF_PACK_HEAD \
+                DSGB10_TP8_PF_SMALL_OPT; do
       [[ -z ${!knob:-} ]] || eargs+=" --setenv $knob=${!knob}"
     done
   else
@@ -756,12 +843,19 @@ build_service_env() {
     if [[ "$v18_enabled" == 1 && -z ${DSGB10_PF_DMR_RSB:-} ]]; then
       eargs+=" --setenv DSGB10_PF_DMR_RSB=1"
     fi
+    if [[ "$v18_enabled" == 1 && -z ${DSGB10_MARKOV_PKT:-} ]]; then
+      eargs+=" --setenv DSGB10_MARKOV_PKT=1"
+    fi
     for knob in DSGB10_V18 DSGB10_PF_SWA_BOUNDARY_AG DSGB10_PF_CED_A2A \
                 DSGB10_PF_LOCAL_WOB DSGB10_PF_LOCAL_WOB256 DSGB10_PF_TOA_XPOSE \
                 DSGB10_PF_LAST39 DSGB10_PF_SKIP39 DSGB10_PF_DMR_DISCARD DSGB10_PF_W2_P24A \
                 DSGB10_TP4_PF_M16 DSGB10_PF_AB_RAGGED DSGB10_PF_AB_4K DSGB10_PF_AB_WO_K0 DSGB10_PF_DMR_RSB \
                 DSGB10_PF_PAIRED DSGB10_PF_L2_PERSIST_MIB DSGB10_PF_PAIRED_SH_SIDE DSGB10_PF_PAIRED_ASYNC_AG0 DSGB10_PF_L2_MISS_NORM DSGB10_PF_MHC_PERS DSGB10_PF_IDX_HIST \
-                DSGB10_TP4_DOWN_RG64 DSGB10_TP4_DRAFT_RG64 DSGB10_TP4_DRAFT_RG64_REG; do
+                DSGB10_TP4_DOWN_RG64 DSGB10_TP4_DRAFT_RG64 DSGB10_TP4_DRAFT_RG64_REG \
+                DSGB10_MARKOV_PKT DSGB10_PF_AB_2K DSGB10_GUMBEL_V20 \
+                DSGB10_PF_PAIR127 DSGB10_PF_COALESCE_US DSGB10_PF_TOA_A2A \
+                DSGB10_PF_PACK4 DSGB10_PF_BURST_US DSGB10_UNFUSED_R5 \
+                DSGB10_PF_ACCEPT_BATCH DSGB10_PF_PACK_HEAD DSGB10_PF_SMALL_OPT; do
       [[ -z ${!knob:-} ]] || eargs+=" --setenv $knob=${!knob}"
     done
     [[ "${DSGB10_AR_FUSE_RS+x}" == x ]] && eargs+=" --setenv DSGB10_AR_FUSE_RS=${DSGB10_AR_FUSE_RS}"
@@ -771,10 +865,14 @@ build_service_env() {
               DSGB10_PF_WOA_FP8 DSGB10_PF_WOA_PQ DSGB10_PF_ATTN64 DSGB10_PF_SUM4_FUSE \
               DSGB10_AR_BULK DSGB10_DRAFT_AR_BULK DSGB10_WIDE_S DSGB10_WIDE_SMIN \
               DSGB10_PAUSE_DRAIN DSGB10_DSPARK_SKIP_ZERO DSGB10_BATCH_MAX_STEP_US \
-              DSGB10_CF_GUMBEL_MLP DSGB10_DOWN_RG32 DSGB10_PF_PROFILE; do
+              DSGB10_CF_GUMBEL_MLP DSGB10_DOWN_RG32 DSGB10_PF_PROFILE DSGB10_GREEN_CTX; do
     [[ "${!knob+x}" == x ]] && eargs+=" --setenv $knob=${!knob}"
   done
-  eargs+=" --setenv DSGB10_L2PF=${DSGB10_L2PF:-d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32}"
+  if [[ "$TP_RANKS" == 8 && "$v18_enabled" == 1 ]]; then
+    eargs+=" --setenv DSGB10_L2PF=${DSGB10_L2PF:-d:d0=50,da=40,db=60,dh=35/c0:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=45,w2=35,w3=20,w3i=35,w4=40,p4=12,q4=sh13/c1:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=55+8,w2=40,w3=20,w3i=38,w4=45+3,p4=14,q4=sh13/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32}"
+  else
+    eargs+=" --setenv DSGB10_L2PF=${DSGB10_L2PF:-d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32}"
+  fi
   eargs+=" --setenv DSGB10_PF_TUNE=hc,small,down=2560 --prefill-rows $prefill_rows --ring-cap 16777216"
   eargs+=" --setenv DSGB10_DRAFT_MAX=7 --setenv DSGB10_DRAFT_DYN=5 --setenv DSGB10_DRAFT_MAXB=${DSGB10_DRAFT_MAXB:-4}"
   eargs+=" --setenv DSGB10_TOP2=1.5,0.2,1.3,1.1,0.05,3.5"

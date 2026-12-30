@@ -53,6 +53,9 @@ void reduce_scatter_rows_bf16(const DevChannel& ch, const __nv_bfloat16* in, siz
                               size_t ld_out, int rows, int cols, cudaStream_t st, int blocks = 16);
 void reduce_scatter_rows_f32(const DevChannel& ch, const float* in, size_t ld_in, float* out, size_t ld_out, int rows,
                              int cols, cudaStream_t st, int blocks = 16);
+void reduce_scatter_rows_f32_bf16(const DevChannel& ch, const float* in, size_t ld_in, __nv_bfloat16* out,
+                                  size_t ld_out, int rows, int cols, cudaStream_t st, int blocks = 16,
+                                  int out_rows = -1);
 
 // All-gather of several buffers in one pipelined collective: for each segment, out = [in_0 | ... |
 // in_(kRanks-1)] of `bytes` each (a multiple of 16). With out_stride, leave gaps between ranks.

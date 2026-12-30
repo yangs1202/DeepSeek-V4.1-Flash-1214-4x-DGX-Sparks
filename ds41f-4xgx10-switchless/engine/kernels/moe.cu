@@ -102,7 +102,7 @@ void select_up_jobs(Params& p) {
     const char* v = std::getenv("DSGB10_TP8_MOE9");
     return !v || std::atoi(v) != 0;
   }();
-  if (nine && p.M >= 2) p.up_jobs = model::kInterPart / 32;
+  if (nine && (p.M >= 2 || model::tp8_moe9_m1())) p.up_jobs = model::kInterPart / 32;
 #endif
 }
 
@@ -227,7 +227,9 @@ __device__ void build_union(Union<RB, FusedRouter>& U, const Params& a, int M) {
 // block), A = the matching 8 activation bytes. The k order inside the block is permuted the same
 // way for A and B, which the per-block scales make invisible.
 __device__ __forceinline__ void mma4(float c[4], uint2 a, uint32_t word, uint32_t sfa, uint32_t sfb) {
-  mma_e4m3_e2m1(c, a.x, 0u, a.y, 0u, e2m1x4_expand(word & 0xFFFFu), e2m1x4_expand(word >> 16), sfa, sfb);
+  uint32_t b0, b1;
+  e2m1x8_expand(word, b0, b1);
+  mma_e4m3_e2m1(c, a.x, 0u, a.y, 0u, b0, b1, sfa, sfb);
 }
 
 // tile_fp8 layout (8-row tiles, 64-byte steps): trade halves with lane t^2, two MMAs (blocks 2p, 2p+1).
@@ -235,8 +237,8 @@ __device__ __forceinline__ void mma8(float c[4], const uint2 (&a)[2], const uint
                                      bool lo) {
   uint32_t s0 = lo ? w.z : w.x, s1 = lo ? w.w : w.y;
   uint32_t r0 = __shfl_xor_sync(0xffffffffu, s0, 2), r1 = __shfl_xor_sync(0xffffffffu, s1, 2);
-  mma_e4m3_e4m3(c, a[0].x, 0u, a[0].y, 0u, lo ? w.x : r0, lo ? w.y : r1, sfa[0], sc & 0xFFu);
-  mma_e4m3_e4m3(c, a[1].x, 0u, a[1].y, 0u, lo ? r0 : w.z, lo ? r1 : w.w, sfa[1], (sc >> 8) & 0xFFu);
+  mma_e4m3_e4m3_bid<0, 0>(c, a[0].x, 0u, a[0].y, 0u, lo ? w.x : r0, lo ? w.y : r1, sfa[0], sc);
+  mma_e4m3_e4m3_bid<0, 1>(c, a[1].x, 0u, a[1].y, 0u, lo ? r0 : w.z, lo ? r1 : w.w, sfa[1], sc);
 }
 
 // Two e2m1 values (one byte, low nibble first) -> fp32.
@@ -254,10 +256,11 @@ __device__ __forceinline__ float2 e4m3x2_to_f2(uint32_t v16) {
 __device__ __forceinline__ void act_frag(uint2 (&a)[2], uint32_t (&sfa)[2], const uint8_t* arow, const uint8_t* srow,
                                          int p, bool live, bool odd) {
 #pragma unroll
-  for (int h = 0; h < 2; ++h) {
+  for (int h = 0; h < 2; ++h)
     a[h] = live ? __ldg(reinterpret_cast<const uint2*>(arow + (2 * p + h) * 32)) : make_uint2(0, 0);
-    sfa[h] = (odd || !live) ? 127u : __ldg(srow + 2 * p + h);
-  }
+  const uint32_t sf = (odd || !live) ? 0x7F7Fu : __ldg(reinterpret_cast<const uint16_t*>(srow + 2 * p));
+  sfa[0] = sf;
+  sfa[1] = sf >> 8;
 }
 
 // 9..16 rows: rows g (a, the MMA's lower half) and g + 8 (a2, its upper half); the scale row srowm is the
@@ -269,18 +272,22 @@ __device__ __forceinline__ void act_frag2(uint2 (&a)[2], uint2 (&a2)[2], uint32_
   for (int h = 0; h < 2; ++h) {
     a[h] = live ? __ldg(reinterpret_cast<const uint2*>(arow + (2 * p + h) * 32)) : make_uint2(0, 0);
     a2[h] = live2 ? __ldg(reinterpret_cast<const uint2*>(arow2 + (2 * p + h) * 32)) : make_uint2(0, 0);
-    sfa[h] = slive ? __ldg(srowm + 2 * p + h) : 127u;
   }
+  const uint32_t sf = slive ? __ldg(reinterpret_cast<const uint16_t*>(srowm + 2 * p)) : 0x7F7Fu;
+  sfa[0] = sf;
+  sfa[1] = sf >> 8;
 }
 __device__ __forceinline__ void mma4h(float c[4], uint2 a, uint2 a2, uint32_t word, uint32_t sfa, uint32_t sfb) {
-  mma_e4m3_e2m1(c, a.x, a2.x, a.y, a2.y, e2m1x4_expand(word & 0xFFFFu), e2m1x4_expand(word >> 16), sfa, sfb);
+  uint32_t b0, b1;
+  e2m1x8_expand(word, b0, b1);
+  mma_e4m3_e2m1(c, a.x, a2.x, a.y, a2.y, b0, b1, sfa, sfb);
 }
 __device__ __forceinline__ void mma8h(float c[4], const uint2 (&a)[2], const uint2 (&a2)[2], const uint32_t (&sfa)[2],
                                       uint4 w, uint32_t sc, bool lo) {
   uint32_t s0 = lo ? w.z : w.x, s1 = lo ? w.w : w.y;
   uint32_t r0 = __shfl_xor_sync(0xffffffffu, s0, 2), r1 = __shfl_xor_sync(0xffffffffu, s1, 2);
-  mma_e4m3_e4m3(c, a[0].x, a2[0].x, a[0].y, a2[0].y, lo ? w.x : r0, lo ? w.y : r1, sfa[0], sc & 0xFFu);
-  mma_e4m3_e4m3(c, a[1].x, a2[1].x, a[1].y, a2[1].y, lo ? r0 : w.z, lo ? r1 : w.w, sfa[1], (sc >> 8) & 0xFFu);
+  mma_e4m3_e4m3_bid<0, 0>(c, a[0].x, a2[0].x, a[0].y, a2[0].y, lo ? w.x : r0, lo ? w.y : r1, sfa[0], sc);
+  mma_e4m3_e4m3_bid<0, 1>(c, a[1].x, a2[1].x, a[1].y, a2[1].y, lo ? r0 : w.z, lo ? r1 : w.w, sfa[1], sc);
 }
 
 // The 1-bit scale code (dsk.h, ScaleCode; made by scale_code below), read by the decode kernels' CS builds.

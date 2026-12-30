@@ -47,6 +47,7 @@
 // their sessions as before the stop.
 #include "dspark/dspark.h"
 #include "model/batch_cost.h"
+#include "model/v18_flags.h"
 #include "server/serve.h"
 #include "server/copy.h"
 #include "server/snap.h"
@@ -232,6 +233,17 @@ class Io {
     for (const Event& e : ev_)
       if (!e.release && !e.rq.conn->dead) return &e.rq;
     return nullptr;
+  }
+  bool wait_submit_us(int timeout_us) {
+    std::unique_lock<std::mutex> l(mu_);
+    auto has = [&] {
+      for (const Event& e : ev_)
+        if (!e.release && !e.rq.conn->dead) return true;
+      return false;
+    };
+    if (has()) return true;
+    if (timeout_us <= 0) return false;
+    return cv_.wait_for(l, std::chrono::microseconds(timeout_us), has);
   }
   void send(const ConnP& c, std::vector<char> f) {
     if (c->dead) return;
@@ -620,6 +632,7 @@ struct Read : weave::Entry {
   int src_pf = 0;             // WARM: the source's prefill frontier
   model::SampleOut first{};   // the last chunk's sample
   int first_row = 0;
+  bool first_emitted = false; // token 0 already sent to front-end before m_.drain() (packed prefill)
   float ops_gpu_ms = 0;       // its state operations' GPU time, read when another read took the marks
   double t_chunk = 0, idle_s = 0;  // when its last chunk ended; the time between its chunks, summed
   uint32_t pair_us_per_row = 8;  // initial TP4 estimate, updated from full-width encoder slices
@@ -1251,7 +1264,39 @@ class Server {
       if (!nestable(*it)) return;
       nest_serial_ = it->serial;
       nest_new_ = it->n - it->q;
+    } else if (tp8_pf_pair127_on() && rot_.empty() &&
+               weave::can_interleave(o_.weave_ms, o_.ced, it->owns_images)) {
+      const int max_pack = tp8_pf_pack4_on() ? model::Model::kMaxPackSegs : 2;
+      int same_elig = 0;
+      bool other_elig = false;
+      const bool my_elig = pair_eligible(*it);
+      const bool my_toa = it->n >= 64;
+      int burst_target = 1;
+      for (auto r = reads_.begin(); r != reads_.end(); ++r) {
+        const int bt = 1 + (int)((r->f.rq.h.flags & fe::kFlagBurstMask) >> fe::kFlagBurstShift);
+        if (bt > burst_target) burst_target = bt;
+        if (pair_eligible(*r)) {
+          if (r != it) other_elig = true;
+          if (my_elig && (r->n >= 64) == my_toa) ++same_elig;
+        }
+      }
+      if (my_elig && same_elig < max_pack) {
+        // Zero tax on short-cold 17-tok C=1 (M<=32 when no concurrent burst hint); capture C=2/C=4 bursts
+        // within one bounded burst deadline so all 2..4 cold requests pack into a single joint pass.
+        const bool burst_window =
+            tp8_pf_pack4_on() && (burst_target > same_elig || same_elig >= 2 || it->n >= 33);
+        const int wait_us = burst_window ? pf_burst_us() : pf_coalesce_us();
+        if (wait_us > 0 && !io_.next_submit()) {
+          const double tnow = now_s();
+          if (same_elig == 1 || burst_deadline_s_ <= 0.0) burst_deadline_s_ = tnow + 1e-6 * wait_us;
+          const int rem_us = (int)((burst_deadline_s_ - tnow) * 1e6);
+          if (rem_us > 0) io_.wait_submit_us(std::min(wait_us, rem_us));
+        }
+        if (io_has_cold_pair_partner(it->n)) return;
+      }
+      if (other_elig) return;  // weave() packs or runs shortest-first without long-read jump
     }
+    burst_deadline_s_ = 0.0;
     if (!whole(*it)) return;  // a long read: its chunks take their turns (weave)
     const bool had_decoders = !rot_.empty();
     const bool did_prefill = it->n - it->q > o_.small_rows;
@@ -1501,8 +1546,8 @@ class Server {
           die("serve: pair owner serials=%llu,%llu missing from reads_",
               (unsigned long long)owner_.serial, (unsigned long long)owner_.serial2);
         if (step_owner_pair(*it1, *it2, false)) {
-          settle(it2);
-          settle(it1);
+          std::list<Read>::iterator its[2] = {it2, it1};
+          settle_pack(its, 2);
         }
         return;
       }
@@ -1559,31 +1604,46 @@ class Server {
       }
       if (active) limit = budget.rows(limit, engram_yield() ? next->layer_us_per_row : next->pair_us_per_row);
     }
-    if (aged == reads_.end() && has_decoders && model::pf_segment() == 2 && (pf_slice_mask() & 1) && reads_.size() >= 2 &&
-        rot_.size() >= 1 && rot_.size() <= 14) {
+    const bool can_cold_pair =
+        !has_decoders && tp8_pf_pair127_on() && weave::can_interleave(o_.weave_ms, o_.ced, false) && reads_.size() >= 2;
+    // The fair weave's aged read goes first, alone.
+    const bool can_active_pair =
+        aged == reads_.end() && has_decoders && model::pf_segment() == 2 && (pf_slice_mask() & 1) && reads_.size() >= 2 &&
+        rot_.size() >= 1 && rot_.size() <= 14;
+    if (can_cold_pair || can_active_pair) {
       const auto it1 = next;
       if (pair_eligible(*it1)) {
-        const auto it2 = pick_second_for_pair(it1);
-        if (it2 != reads_.end() && pair_schedule_ok(it1->n + it2->n, (int)rot_.size())) {
-          it1->picked = ++ws_.picks;
-          it2->picked = ++ws_.picks;
-          owner_ = SliceOwner{};
-          owner_.active = true;
-          owner_.pair = true;
-          owner_.serial = it1->serial;
-          owner_.serial2 = it2->serial;
-          owner_.rows = it1->n;
-          owner_.rows2 = it2->n;
-          owner_.next_layer = 0;
-          owner_.end_layer = model::kLayers;
-          owner_.pc_last = true;
-          owner_.pc_fresh = true;
-          it1->t_chunk = it2->t_chunk = now_s();
-          if (step_owner_pair(*it1, *it2, false)) {
-            settle(it2);
-            settle(it1);
+        if (can_cold_pair && tp8_pf_pack4_on()) {
+          std::list<Read>::iterator its[model::Model::kMaxPackSegs];
+          const int nseg = pick_pack_partners(it1, its);
+          if (nseg >= 2) {
+            for (int i = 0; i < nseg; ++i) its[i]->picked = ++ws_.picks;
+            run_cold_pack(its, nseg);
+            return;
           }
-          return;
+        } else {
+          const auto it2 = pick_second_for_pair(it1);
+          if (it2 != reads_.end() && (can_cold_pair || pair_schedule_ok(it1->n + it2->n, (int)rot_.size()))) {
+            it1->picked = ++ws_.picks;
+            it2->picked = ++ws_.picks;
+            owner_ = SliceOwner{};
+            owner_.active = true;
+            owner_.pair = true;
+            owner_.serial = it1->serial;
+            owner_.serial2 = it2->serial;
+            owner_.rows = it1->n;
+            owner_.rows2 = it2->n;
+            owner_.next_layer = 0;
+            owner_.end_layer = model::kLayers;
+            owner_.pc_last = true;
+            owner_.pc_fresh = true;
+            it1->t_chunk = it2->t_chunk = now_s();
+            if (step_owner_pair(*it1, *it2, false)) {
+              std::list<Read>::iterator its[2] = {it2, it1};
+              settle_pack(its, 2);
+            }
+            return;
+          }
         }
       }
     }
@@ -1904,9 +1964,51 @@ class Server {
     return kTable[rbin][lbin];
   }
 
+  static bool tp8_pf_pair127_on() {
+    return model::pf_pair127() && model::pf_segment() == 2;
+  }
+
+  static bool tp8_pf_pack4_on() {
+    return tp8_pf_pair127_on() && model::pf_pack4();
+  }
+
+  static int pair_max_seg() { return tp8_pf_pair127_on() ? 127 : 63; }
+
+  static int pf_coalesce_us() {
+    static const int v = [] {
+      const char* s = std::getenv(model::kRanks == 8 ? "DSGB10_TP8_PF_COALESCE_US" : "DSGB10_PF_COALESCE_US");
+      if (!s || !*s) return 0;
+      const int n = std::atoi(s);
+      return n < 0 ? 0 : (n > 5000 ? 5000 : n);
+    }();
+    return v;
+  }
+
+  static int pf_burst_us() {
+    static const int v = [] {
+      const char* s = std::getenv(model::kRanks == 8 ? "DSGB10_TP8_PF_BURST_US" : "DSGB10_PF_BURST_US");
+      if (!s || !*s) return 2000;
+      const int n = std::atoi(s);
+      return n < 0 ? 0 : (n > 10000 ? 10000 : n);
+    }();
+    return v;
+  }
+
+  bool io_has_cold_pair_partner(int first_n) const {
+    const Request* next = io_.next_submit();
+    if (!next) return false;
+    if (Io::cancelled(*next) || flying_.count(next->h.session_id)) return false;
+    const int n = (int)next->prompt.size();
+    if (n < 9 || n > pair_max_seg() || n <= o_.small_rows || !next->spans.empty()) return false;
+    if ((n >= 64) != (first_n >= 64)) return false;
+    if (o_.snap_every > 0 && n >= o_.snap_every) return false;
+    return can_start(*next);
+  }
+
   bool pair_eligible(const Read& r) const {
-    if (r.q != 0 || r.pos != 0 || r.n < 9 || r.n > 63 || r.n <= o_.small_rows) return false;
-    if (r.n > active_chunk_rows(true)) return false;
+    const int lim = pair_max_seg();
+    if (r.q != 0 || r.pos != 0 || r.n < 9 || r.n > lim || r.n <= o_.small_rows) return false;
+    if (r.n > active_chunk_rows(!rot_.empty())) return false;
     if (r.ced || r.resume || r.owns_images || r.replay_pending || !r.f.rq.spans.empty()) return false;
     if (o_.snap_every > 0 && r.n >= o_.snap_every) return false;
     return !Io::cancelled(r.f.rq);
@@ -1915,24 +2017,181 @@ class Server {
   std::list<Read>::iterator pick_second_for_pair(std::list<Read>::iterator it1) {
     const uint64_t no = ws_.picks + 2;
     const bool waited = (no % weave::kWaitedEvery) == 0;
+    const bool toa1 = it1->n >= 64;
+    const int cap = std::max(o_.prefill_rows, kReplay);
+    const int max_m = std::min(2 * pair_max_seg(), cap);
+    auto pair_ok = [&](const Read& r) {
+      if (!pair_eligible(r) || (r.n >= 64) != toa1) return false;
+      if (r.slot == it1->slot || r.f.rq.h.session_id == it1->f.rq.h.session_id) return false;
+      const int tot = it1->n + r.n;
+      if (tot > max_m) return false;
+      if (toa1) {
+        const int qr = ((tot + model::kRanks - 1) / model::kRanks + 7) & ~7;
+        if (model::kRanks * qr > cap) return false;
+      }
+      return true;
+    };
+    if (waited) {
+      // Preserve weave fairness (kWaitedEvery): never let a short pair consume a reserved turn
+      // belonging to a longer or opposite-bucket read.
+      auto old = reads_.end();
+      for (auto it = reads_.begin(); it != reads_.end(); ++it)
+        if (it != it1 && (old == reads_.end() || it->picked < old->picked)) old = it;
+      return (old != reads_.end() && pair_ok(*old)) ? old : reads_.end();
+    }
     auto best = reads_.end();
     for (auto it = reads_.begin(); it != reads_.end(); ++it) {
-      if (it == it1) continue;
-      if (best == reads_.end() || (waited ? it->picked < best->picked : (it->n - it->pos) < (best->n - best->pos)))
-        best = it;
+      if (it == it1 || !pair_ok(*it)) continue;
+      if (best == reads_.end() || (it->n - it->pos) < (best->n - best->pos)) best = it;
     }
-    if (best == reads_.end() || !pair_eligible(*best)) return reads_.end();
-    if (best->slot == it1->slot || best->f.rq.h.session_id == it1->f.rq.h.session_id) return reads_.end();
-    if (it1->n + best->n > 126) return reads_.end();
     return best;
   }
 
+  int pick_pack_partners(std::list<Read>::iterator it1, std::list<Read>::iterator out[model::Model::kMaxPackSegs]) {
+    out[0] = it1;
+    int nseg = 1;
+    int tot = it1->n;
+    const bool toa1 = it1->n >= 64;
+    const int cap = std::max(o_.prefill_rows, kReplay);
+    const int max_m = std::min(model::Model::kMaxPackSegs * pair_max_seg(), std::min(512, cap));
+    auto already = [&](std::list<Read>::iterator cand) {
+      for (int i = 0; i < nseg; ++i)
+        if (out[i] == cand) return true;
+      return false;
+    };
+    auto pack_ok = [&](const Read& r) {
+      if (!pair_eligible(r) || (r.n >= 64) != toa1) return false;
+      for (int i = 0; i < nseg; ++i) {
+        if (r.slot == out[i]->slot || r.f.rq.h.session_id == out[i]->f.rq.h.session_id) return false;
+      }
+      const int ntot = tot + r.n;
+      if (ntot > max_m) return false;
+      if (toa1) {
+        const int qr = ((ntot + model::kRanks - 1) / model::kRanks + 7) & ~7;
+        if (model::kRanks * qr > cap) return false;
+      }
+      return true;
+    };
+    while (nseg < model::Model::kMaxPackSegs) {
+      const uint64_t no = ws_.picks + (uint64_t)(nseg + 1);
+      const bool waited = (no % weave::kWaitedEvery) == 0;
+      std::list<Read>::iterator next = reads_.end();
+      if (waited) {
+        auto old = reads_.end();
+        for (auto it = reads_.begin(); it != reads_.end(); ++it)
+          if (!already(it) && (old == reads_.end() || it->picked < old->picked)) old = it;
+        if (old != reads_.end() && pack_ok(*old)) next = old;
+      } else {
+        for (auto it = reads_.begin(); it != reads_.end(); ++it) {
+          if (already(it) || !pack_ok(*it)) continue;
+          if (next == reads_.end() || (it->n - it->pos) < (next->n - next->pos)) next = it;
+        }
+      }
+      if (next == reads_.end()) break;
+      out[nseg++] = next;
+      tot += next->n;
+    }
+    return nseg;
+  }
+
+  // Pre-emit sampled first tokens for all uncancelled packed segments BEFORE m_.drain() (matching solo end()),
+  // then settle every segment in reverse order so its decode priority and drain/accounting match settle().
+  void settle_pack(std::list<Read>::iterator* its, int nseg) {
+    for (int i = nseg - 1; i >= 0; --i) {
+      Read& r = *its[i];
+      if (!r.replay_done || Io::cancelled(r.f.rq)) continue;
+      if (r.first.row[r.first_row].flags & (model::ops::kSampNumerical | model::ops::kSampApprox)) continue;
+      if (!r.first_emitted) {
+        const double t_emit = now_s();
+        if (!r.resume) r.f.t_first = t_emit;
+        const int32_t tok0 = r.first.row[r.first_row].token;
+        tokens(r.f.rq, r.first, r.first_row);
+        r.f.last_token_enqueue_s = t_emit;
+        r.f.out.push_back(tok0);
+        r.first_emitted = true;
+      }
+    }
+    for (int i = 0; i < nseg; ++i) settle(its[i]);
+  }
+
+  void run_cold_pack(std::list<Read>::iterator* its, int nseg) {
+    Session* ss[model::Model::kMaxPackSegs];
+    bool canc[model::Model::kMaxPackSegs];
+    const double now = now_s();
+    int M = 0;
+    Cmd c{};
+    c.op = kCmdPrefillPack;
+    c.pack_n = nseg;
+    c.pf_lbeg = 0;
+    c.pf_lend = model::kLayers;
+    c.flags = kPfFresh;
+    for (int i = 0; i < nseg; ++i) {
+      Read& r = *its[i];
+      ss[i] = find(r.f.rq.h.session_id);
+      if (!ss[i] || ss[i]->slot != r.slot || !ss[i]->hist.empty()) die("serve: cold pack session mismatch");
+      canc[i] = Io::cancelled(r.f.rq);
+      r.idle_s += now - r.t_chunk;
+      r.t_chunk = now;
+      c.pack_slot[i] = r.slot;
+      c.pack_rows[i] = r.n;
+      c.pack_handle[i] = ss[i]->h;
+      c.pack_sp[i] = r.f.sp;
+      if (!canc[i]) c.pack_sample_mask |= (1u << i);
+      M += r.n;
+    }
+    const bool sl_trace = gap_trace_lvl() > 0;
+    const double t_sl0 = sl_trace ? now_s() : 0.0;
+    uint64_t ks[model::Model::kMaxPackSegs];
+    int krows[model::Model::kMaxPackSegs] = {};
+    for (auto& k : ks) k = ~0ull;
+    {
+      WatchdogGuard wd_guard(wd_);
+      issue(c);
+      run_prefill_pack(m_, c, ks, krows);
+      for (int i = 0; i < nseg; ++i) {
+        if (ks[i] != ~0ull) {
+          its[i]->first = m_.wait(ks[i]);
+          its[i]->first_row = krows[i];
+          if (its[i]->first.row[krows[i]].flags & (model::ops::kSampNumerical | model::ops::kSampApprox)) {
+            std::fprintf(stderr, "ERROR: uncertified/numerical packed terminal sample req=%llu (flags=0x%x)\n",
+                         (unsigned long long)its[i]->f.rq.h.req_id, its[i]->first.row[krows[i]].flags);
+          }
+        }
+      }
+    }
+    if (sl_trace) {
+      std::fprintf(stderr, "PACK_TRACE nseg=%d M=%d sl_ms=%.2f\n", nseg, M, (now_s() - t_sl0) * 1e3);
+    }
+    bool set_pend = false;
+    for (int i = 0; i < nseg; ++i) {
+      Read& r = *its[i];
+      const auto& pr = r.prompt();
+      ++r.tu().chunks;
+      ss[i]->prefilled(0, r.n);
+      ss[i]->hist.insert(ss[i]->hist.end(), pr.begin(), pr.begin() + r.n);
+      r.pos = r.n;
+      r.replay_done = !canc[i];
+      if (!canc[i] && !set_pend) {
+        r.tu().pending = true;
+        set_pend = true;
+      } else {
+        r.tu().pending = false;
+      }
+    }
+    ws_.pf = {};
+    burst_deadline_s_ = 0.0;
+    // Reverse order so its[0] settles last and lands at rot_.front() (matching pair convention).
+    std::list<Read>::iterator rev[model::Model::kMaxPackSegs];
+    for (int i = 0; i < nseg; ++i) rev[i] = its[nseg - 1 - i];
+    settle_pack(rev, nseg);
+    if (!rot_.empty() && !reads_.empty()) ws_.decode_due = true;
+  }
+
   // Conservative upper bound (us) for a paired prefill slice of `layers` (5 or 10) at total M.
-  // Calibrated above observed PAIR_TRACE maxima (M=50..62: 10L <=33.9, 5L <=17.1, term <=21.6 ms;
-  // M=65: 10L <=33.5, term <=36.1 ms; M=106..115: 10L <=44.0, 5L <=22.2, term <=27.6 ms).
+  // M<=126 bins calibrated from PAIR_TRACE; M=128..254 TP=8 bins are conservative upper bounds (10L <=46..52 ms).
   static uint32_t pair_slice_upper_us(int M, int layers, bool terminal) {
-    const int mbin = M <= 32 ? 0 : M <= 64 ? 1 : M <= 96 ? 2 : 3;
-    static constexpr uint32_t k10[4] = {26000, 35000, 42000, 46000};
+    const int mbin = M <= 32 ? 0 : M <= 64 ? 1 : M <= 96 ? 2 : M <= 192 ? 3 : 4;
+    static constexpr uint32_t k10[5] = {26000, 35000, 42000, 46000, 52000};
     const uint32_t base = (layers == 10) ? k10[mbin] : (k10[mbin] * 55u) / 100u;
     return base + (terminal ? 5000u : 0u);
   }
@@ -1981,7 +2240,7 @@ class Server {
     const int M = owner_.rows + owner_.rows2;
     const int lbeg = owner_.next_layer;
     int lend = owner_.end_layer;
-    if (!draining_stop) {
+    if (!draining_stop && (!rot_.empty() || !tp8_pf_pair127_on())) {
       const int S = (int)rot_.size();
       const bool can10 = (lbeg + 10 <= owner_.end_layer);
       const bool term10 = (lbeg + 10 == owner_.end_layer);
@@ -2015,20 +2274,21 @@ class Server {
     const bool sl_trace = gap_trace_lvl() > 0;
     const double t_sl0 = sl_trace ? now_s() : 0.0;
     uint64_t k0 = ~0ull, k1 = ~0ull;
+    int kr0 = 0, kr1 = 0;
     {
       WatchdogGuard wd_guard(wd_);
       issue(c);
-      run_prefill_pair(m_, c, &k0, &k1);
-      if (k0 != ~0ull) r1.first = m_.wait(k0), r1.first_row = 0;
-      if (k1 != ~0ull) r2.first = m_.wait(k1), r2.first_row = 0;
-      m_.drain();
-      if (k0 != ~0ull && (r1.first.row[0].flags & (model::ops::kSampNumerical | model::ops::kSampApprox))) {
+      run_prefill_pair(m_, c, &k0, &k1, &kr0, &kr1);
+      if (k0 != ~0ull) r1.first = m_.wait(k0), r1.first_row = kr0;
+      if (k1 != ~0ull) r2.first = m_.wait(k1), r2.first_row = kr1;
+      if (!last_slice || draining_stop || !tp8_pf_pair127_on()) m_.drain();
+      if (k0 != ~0ull && (r1.first.row[kr0].flags & (model::ops::kSampNumerical | model::ops::kSampApprox))) {
         std::fprintf(stderr, "ERROR: uncertified/numerical paired terminal sample req=%llu (flags=0x%x)\n",
-                     (unsigned long long)f1.rq.h.req_id, r1.first.row[0].flags);
+                     (unsigned long long)f1.rq.h.req_id, r1.first.row[kr0].flags);
       }
-      if (k1 != ~0ull && (r2.first.row[0].flags & (model::ops::kSampNumerical | model::ops::kSampApprox))) {
+      if (k1 != ~0ull && (r2.first.row[kr1].flags & (model::ops::kSampNumerical | model::ops::kSampApprox))) {
         std::fprintf(stderr, "ERROR: uncertified/numerical paired terminal sample req=%llu (flags=0x%x)\n",
-                     (unsigned long long)f2.rq.h.req_id, r2.first.row[0].flags);
+                     (unsigned long long)f2.rq.h.req_id, r2.first.row[kr1].flags);
       }
     }
     if (sl_trace) {
@@ -2449,7 +2709,7 @@ class Server {
     const double t_first = now_s();
     if (resume) f.resume_s += t_first - r.t0;
     else {
-      f.t_first = t_first;
+      if (!r.first_emitted) f.t_first = t_first;
       f.prefill_wait_us = us(r.idle_s);
     }
     if (ced && !cancelled) S->dec_lo = n - kReplay;
@@ -2484,9 +2744,12 @@ class Server {
       return ended(f, fe::kError);
     }
     const int32_t tok0 = r.first.row[r.first_row].token;
-    tokens(f.rq, r.first, r.first_row);
-    f.last_token_enqueue_s = now_s();
-    f.out.push_back(tok0);
+    if (!r.first_emitted) {
+      tokens(f.rq, r.first, r.first_row);
+      f.last_token_enqueue_s = now_s();
+      f.out.push_back(tok0);
+      r.first_emitted = true;
+    }
     drain();
     tu.ops_gpu_ms = r.ops_gpu_ms;
     if (tu.pending) tu.add_split(m_);  // the last chunk's
@@ -3490,6 +3753,7 @@ class Server {
   uint64_t nest_serial_ = 0;
   int nest_new_ = -1;  // its new rows; -1: the submit did not fit after all
   weave::Last parked_pf_{};
+  double burst_deadline_s_ = 0.0;
   double last_decode_out_s_ = 0.0;
   uint64_t pending_replay_serial_ = 0;  // serial of read awaiting standalone CED replay phase
   std::deque<Request> held_, ready_, wait_;  // submits for a session in flight; those let go when it ended;

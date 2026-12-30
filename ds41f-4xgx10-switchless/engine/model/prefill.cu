@@ -94,7 +94,13 @@ void Model::Impl::prefill_buffers(Prefill& p, int M) {
   const int Q = q_rows(M), padded = kRanks * Q;
   p.cap = M, p.Q = Q;
   int mf = M;  // the largest chunk whose MoE fuses its combine: only those use ymoe and ysum
-  while (mf > 1 && !dsk::moe_prefill_fuses(mf)) --mf;
+  // Preserve TP=8 old fused upper bound (P*(256+kInterTile) <= 12 MiB, M<=3640) so ymoe/ysum can never overflow on fallback.
+  auto may_fuse = [](int m) {
+    if (dsk::moe_prefill_fuses(m)) return true;
+    if constexpr (kRanks == 8) return (size_t)m * kTopK * (256 + kInterTile) <= (12u << 20);
+    return false;
+  };
+  while (mf > 1 && !may_fuse(mf)) --mf;
   p.x = dalloc<bf16>((size_t)Q * kHcDim);
   p.mid = dalloc<bf16>((size_t)Q * kHcDim);
   p.y = dalloc<bf16>((size_t)Q * kDim);
@@ -112,7 +118,7 @@ void Model::Impl::prefill_buffers(Prefill& p, int M) {
   p.ymoe = dalloc<float>((size_t)kRanks * q_rows(mf) * kDim);
   p.yq = dalloc<uint8_t>((size_t)padded * kDim);
   p.ys = dalloc<uint8_t>((size_t)padded * kDim / 32);
-  p.gath = dalloc<uint8_t>((size_t)kRanks * kDim * 2);
+  p.gath = dalloc<uint8_t>((size_t)Model::kMaxPackSegs * kRanks * kDim * 2);
   p.tok = dalloc<int>(M);
   p.pos = dalloc<int>(M);
   p.ridx = dalloc<int>((size_t)padded * kTopK);
@@ -349,13 +355,15 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
       if (rank == 0)
         std::printf("rank 0: prefill token-owner 64-head attention (DSGB10_PF_TOA=1): %.2f GiB (%.2f GiB free)\n",
                     (double)(free1 - free2) / 1073741824.0, free2 / 1073741824.0);
-      // Paired 2-chunk encoder W1/W3 (DSGB10_PF_PAIRED, TP=4): holds two chunks' rank-local residual/mixes
-      // (~0.33 GiB) so layers 0..19 read all 384 routed W1/W3 experts once across up to 2*cap rows while
+      // Paired 2-chunk encoder W1/W3 (DSGB10_PF_PAIRED): holds two chunks' rank-local residual/mixes
+      // (~0.29-0.33 GiB) so layers 0..19 read all 384 routed W1/W3 experts once across up to 2*cap rows while
       // keeping Direct-MR W2 separate per chunk (<= 12 MiB L2-hot). 0-ULP bit-identical to separate chunks.
       static const bool want_paired =
-          (kRanks == 4) && (!std::getenv("DSGB10_PF_PAIRED") || std::atoi(std::getenv("DSGB10_PF_PAIRED")) != 0);
-      if (want_paired && M >= 8192 && min_free >= (uint64_t)(10.5 * 1073741824.0)) {
-        uint64_t p_vote[2] = {1, 0}, p_all[kRanks][2] = {};
+          (kRanks == 4)
+              ? (!std::getenv("DSGB10_PF_PAIRED") || std::atoi(std::getenv("DSGB10_PF_PAIRED")) != 0)
+              : model::v18_knob("DSGB10_PF_PAIRED", true);
+      if (M >= 8192 && min_free >= (uint64_t)(10.5 * 1073741824.0)) {
+        uint64_t p_vote[2] = {want_paired ? 1ull : 0ull, 0ull}, p_all[kRanks][2] = {};
         CUDA_CHECK(cudaMemcpyAsync(p.gath + (size_t)rank * 16, p_vote, 16, cudaMemcpyHostToDevice, st));
         comm::allgather(ch, p.gath + (size_t)rank * 16, p.gath, 16, st);
         CUDA_CHECK(cudaMemcpyAsync(p_all, p.gath, sizeof(p_all), cudaMemcpyDeviceToHost, st));
@@ -544,21 +552,27 @@ void Model::Impl::prefill_engram(int a, int M, int set) {
   }
 }
 
-void Model::Impl::prefill_engram_pair(int u0, int M0, int u1, int M1, int set) {
+void Model::Impl::prefill_engram_pack(const int* units, const int* lens, int nseg, int set) {
   Prefill& p = *pf;
   p.e_pos0[set] = -1, p.e_n[set] = 0;  // never alias a singleton lookup
   if (!store) return;
   for (int i = 2 * set; i < 2 * set + 2; ++i)
     while (__atomic_load_n(&p.e_done[i], __ATOMIC_ACQUIRE) < p.e_wait[i]) {
     }
-  const auto& h0 = hist_of(u0);
-  const auto& h1 = hist_of(u1);
-  if ((int)h0.size() < M0 || (int)h1.size() < M1)
-    die("prefill_pair: Engram history too short (%zu<%d or %zu<%d)", h0.size(), M0, h1.size(), M1);
-  const int M = M0 + M1;
+  int M = 0;
+  for (int i = 0; i < nseg; ++i) {
+    const auto& hi = hist_of(units[i]);
+    if ((int)hi.size() < lens[i])
+      die("prefill_pack: Engram history too short for seg %d (%zu<%d)", i, hi.size(), lens[i]);
+    M += lens[i];
+  }
   p.ids[set].resize((size_t)M * 2 * kEngramCols);
-  engram::hash_positions(*emap, h0.data(), nullptr, 0, M0, p.ids[set].data());
-  engram::hash_positions(*emap, h1.data(), nullptr, 0, M1, p.ids[set].data() + (size_t)M0 * 2 * kEngramCols);
+  int off = 0;
+  for (int i = 0; i < nseg; ++i) {
+    const auto& hi = hist_of(units[i]);
+    engram::hash_positions(*emap, hi.data(), nullptr, 0, lens[i], p.ids[set].data() + (size_t)off * 2 * kEngramCols);
+    off += lens[i];
+  }
   for (int e = 0; e < 2; ++e) {
     engram::CellMap cm;
     cm.build(store->split(), e, p.ids[set].data(), M);
@@ -934,7 +948,8 @@ static PfWoPlan resolve_pf_wo_plan(bool p_toa, int L, int win_lo, int M, int Q, 
 
   PfWoPlan plan;
   const bool toa_enc = p_toa && L < 20 && win_lo < 0 && !is_pair;
-  const bool m_ok = M >= 8192 || (pf_ab_4k() && toa_enc && M >= 4096);
+  const bool m_ok = M >= 8192 || (pf_ab_4k() && toa_enc &&
+                                  (M >= 4096 || (model::pf_ab_2k() && M >= 2048)));
   const bool ragged_ok = pf_ab_ragged() && M <= kRanks * Q && (kRanks * Q - M) < (Q / 2);
   plan.ab = ab_on && dmr_on && m_ok && (M == kRanks * Q || ragged_ok) && (Q % 2) == 0 && !dsk::moe_prefill_fuses(M) &&
             (size_t)kRanks * Q * 256 * 4 <= ch_cap;
@@ -942,10 +957,11 @@ static PfWoPlan resolve_pf_wo_plan(bool p_toa, int L, int win_lo, int M, int Q, 
   // Ragged chunks pack oq_all/p.oq by rank-local stride n while p.part uses stride Q.
   const bool can_toa_wo = toa_enc && !has_wp && pf_attn64 && Q * kRanks <= cap && n > Q / 2;
   if (!can_toa_wo) return plan;
+  const int min_qh = model::pf_ab_2k() ? 128 : 256;
   if (ab_wo_env && M == kRanks * Q && n == Q) {
     plan.legacy_wo = true;
     plan.k0 = 0;
-  } else if (pf_woa_fp8 && pf_woa_pq && pf_sum4_fuse && (Q / 2) >= 256 && pf_ab_wo_k0() >= 0) {
+  } else if (pf_woa_fp8 && pf_woa_pq && pf_sum4_fuse && n >= 256 && (Q / 2) >= min_qh && pf_ab_wo_k0() >= 0) {
     plan.grouped_pq = true;
     plan.k0 = pf_ab_wo_k0();
   } else if (ab_wob3_env && pf_sum4_fuse && (Q / 2) >= 256 && M == kRanks * Q && n == Q) {
@@ -986,8 +1002,16 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   const float2* tab = L < 2 ? rope_plain : rope_yarn;
   const attn::Window win{p.lin_kv, p.lin_sc, -1, base};
   const bool toa = p.toa && L < 20 && win_lo < 0 && M >= 64;
+  static const bool pf_attn64 =
+      !std::getenv("DSGB10_PF_ATTN64") || std::atoi(std::getenv("DSGB10_PF_ATTN64")) != 0;
+  const bool has_wp = has_wave_probe(opt.wave_probe, L);
+  const PfWoPlan plan = resolve_pf_wo_plan(p.toa, L, win_lo, M, Q, n, ch.cap, p.cap, has_wp, false);
+  // v22 Bet 1A: 1x local w.wqb + alltoall_rows + sparse_attn_p64 + alltoall_rows + 1x local w.woa/w.wob
+  // for M in [64, 512] (0-bit exact, kRanks-x less L<20 attention weight DRAM traffic).
+  const bool local_toa_a2a = model::pf_toa_a2a() && pf_toa_xpose() && toa && pf_attn64 &&
+                             M >= 64 && M <= 512 && kRanks * Q <= p.cap && !plan.ab && !plan.legacy_wo && !has_wp;
   const bool pack_qkv = (pf_pack_qkv && M >= 64) || toa;
-  const bool need_q_ag = !toa || (idx_stride && idx_src(L) && M >= 512);
+  const bool need_q_ag = !toa || local_toa_a2a || (idx_stride && idx_src(L) && M >= 512);
   const bool local_pair = ncomp == 2 && model::prefill_uses_local_pair(a, M, pf_local_pair) &&
                           (a / 2 + kRanks * (Q / 2)) <= kvs[kv_slot(L)].cap;
   if (n > 0) {
@@ -1052,13 +1076,11 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     if (ncomp > 1) ag[nag++] = {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4};
   }
   if (fuse_wpf) ag[nag++] = {p.wpf, p.wpf_all, (size_t)Q * kIdxHeads * 4};
-  static const bool pf_attn64 =
-      !std::getenv("DSGB10_PF_ATTN64") || std::atoi(std::getenv("DSGB10_PF_ATTN64")) != 0;
   static const bool pf_wqb_ov =
       !std::getenv("DSGB10_PF_WQB_OV") || std::atoi(std::getenv("DSGB10_PF_WQB_OV")) != 0;
-  const bool wqb_ov_qkv = pf_wqb_ov && toa && !idx_src(L) && pf_attn64 && Q * kRanks <= p.cap;
-  const bool wqb_ov_idx = pf_wqb_ov && toa && idx_src(L) && idx_stride && L < 20 && !reindex(L) && M >= 512 &&
-                          pf_attn64 && Q * kRanks <= p.cap;
+  const bool wqb_ov_qkv = !local_toa_a2a && pf_wqb_ov && toa && !idx_src(L) && pf_attn64 && Q * kRanks <= p.cap;
+  const bool wqb_ov_idx = !local_toa_a2a && pf_wqb_ov && toa && idx_src(L) && idx_stride && L < 20 && !reindex(L) &&
+                          M >= 512 && pf_attn64 && Q * kRanks <= p.cap;
   auto run_local_wqb = [&]() {
     if (n <= 0) return;
     const size_t wqb_b = (size_t)kQ * kQLora, sqb_b = (size_t)(kQ / 32) * (kQLora / 32);
@@ -1122,11 +1144,32 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       CUDA_CHECK(cudaMemcpyAsync(snap_kv(sn.second, L), p.lin_kv + off * kHead, kSnapKv, cudaMemcpyDeviceToDevice, p.cs));
       CUDA_CHECK(cudaMemcpyAsync(snap_sc(sn.second, L), p.lin_sc + off * (kHead / 32), kSnapSc, cudaMemcpyDeviceToDevice, p.cs));
     }
-    const bool has_wp = has_wave_probe(opt.wave_probe, L);
-    const PfWoPlan plan = resolve_pf_wo_plan(p.toa, L, win_lo, M, Q, n, ch.cap, p.cap, has_wp, false);
-    const bool local_toa_wo = pf_toa_xpose() && toa && pf_attn64 &&
+    const bool local_toa_wo = !local_toa_a2a && pf_toa_xpose() && toa && pf_attn64 &&
                               (M == 64 || M == 128) && M == kRanks * Q && kRanks * Q <= p.cap &&
                               !plan.ab && !plan.legacy_wo && !has_wp;
+    if (local_toa_a2a) {
+      if (prof) pev_rec(1, st);
+      const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.o, kQ};
+      dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
+      constexpr size_t rb = (size_t)kQ * sizeof(bf16);
+      const comm::A2aSeg q_a2a{p.o, rb, p.q, rb, rb};
+      comm::alltoall_rows(ch, &q_a2a, 1, Q, st, kRsBlocks);
+      if (prof) pev_rec(2, st);
+      if (n > 0) {
+        const int kmax = L < 2 ? 0 : kIdxTopk;
+        const int* tk_r0 = L < 2 ? nullptr : p.topk[idx_slot(index_source(L))] + (size_t)r0 * kIdxTopk;
+        const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs[kv_slot(kv_source(L))].compressed();
+        dsk::sparse_attn_p64(U(p.q), (size_t)Q * kQ, p.pos + r0, n, tab, win, ckv, tk_r0, kmax, g.sink, U(p.o), st, 0,
+                             nullptr, nullptr);
+      }
+      if (prof) pev_rec(3, st);
+      rs_join(p, st);
+      const comm::A2aSeg o_a2a{p.o, rb, p.q, rb, rb};
+      comm::alltoall_rows(ch, &o_a2a, 1, Q, st, kRsBlocks);
+      dsk::gemm_woa_p(p.q, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
+      local_wob_rs_p(L, M, false, prof);
+      return;
+    }
     if (n > 0) {
       const int kmax = L < 2 ? 0 : kIdxTopk;
       const int* tk_r0 = L < 2 ? nullptr : p.topk[idx_slot(index_source(L))] + (size_t)r0 * kIdxTopk;
@@ -1281,19 +1324,35 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   }
 }
 
-void Model::Impl::attention_p_pair(int L, int s0, int M0, int s1, int M1) {
-  NVTX_RANGE("attn_pair L%02d", L);
-  const int u0 = unit_of[s0], u1 = unit_of[s1];
+void Model::Impl::attention_p_pack(int L, const int* slots, const int* lens, int nseg) {
+  NVTX_RANGE("attn_pack L%02d", L);
   Prefill& p = *pf;
   const LayerW& w = lw[L];
   const PLayer& g = p.pl[L];
-  const int M = M0 + M1, Q = p.rq, r0 = p.r0, n = p.n;
+  int offs[Model::kMaxPackSegs], units[Model::kMaxPackSegs];
+  int M = 0;
+  for (int i = 0; i < nseg; ++i) {
+    offs[i] = M;
+    M += lens[i];
+    units[i] = unit_of[slots[i]];
+  }
+  const int Q = p.rq, r0 = p.r0, n = p.n;
   const int ncomp = kv_src(L) ? (ratio_of(L) > 1 ? 2 : 1) : 0;
   const float2* tab = L < 2 ? rope_plain : rope_yarn;
+  static const bool pf_attn64 =
+      !std::getenv("DSGB10_PF_ATTN64") || std::atoi(std::getenv("DSGB10_PF_ATTN64")) != 0;
+  const bool pack_toa = model::pf_pair127() && p.toa && L < 20 && lens[0] >= 64 &&
+                        pf_attn64 && Q * kRanks <= p.cap;
+  const bool pack_toa_a2a = pack_toa && model::pf_toa_a2a() && pf_toa_xpose() && M <= 512 &&
+                            !has_wave_probe(opt.wave_probe, L);
   if (n > 0) {
     const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
                                 {g.wkv, g.skv, p.kvx + (size_t)r0 * kHead, kHead}};
     dsk::gemm_fp8_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, seg, 2, kDim, st);
+    if (pack_toa_a2a) {
+      attn::q_norm(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.qr), n, st);
+      dsk::act_quant(p.qr, n, kQLora, p.qq + (size_t)r0 * kQLora, p.qs + (size_t)r0 * (kQLora / 32), st);
+    }
     if (ncomp) {
       dsk::gemm_bf16_p(p.y, n, g.ckv, kHead, kDim, p.ckvf + (size_t)r0 * kHead, st);
       if (ncomp > 1) dsk::gemm_bf16_p(p.y, n, g.cgate, kHead, kDim, p.cscf + (size_t)r0 * kHead, st);
@@ -1302,26 +1361,121 @@ void Model::Impl::attention_p_pair(int L, int s0, int M0, int s1, int M1) {
   }
   comm::AgSeg ag[comm::kMaxAgSegs];
   int nag = 0;
-  ag[nag++] = {p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2};
+  if (pack_toa_a2a) {
+    ag[nag++] = {p.qq + (size_t)r0 * kQLora, p.qq, (size_t)Q * kQLora};
+    ag[nag++] = {p.qs + (size_t)r0 * (kQLora / 32), p.qs, (size_t)Q * (kQLora / 32)};
+  } else if (!pack_toa) {
+    ag[nag++] = {p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2};
+  }
   ag[nag++] = {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2};
   if (ncomp) {
     ag[nag++] = {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4};
     if (ncomp > 1) ag[nag++] = {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4};
   }
   comm::allgather_multi(ch, ag, nag, st);
-  const attn::Window win0{p.lin_kv, p.lin_sc, -1, 0};
-  const attn::Window win1{p.lin_kv + (size_t)M0 * kHead, p.lin_sc + (size_t)M0 * (kHead / 32), -1, 0};
+  attn::Window wins[Model::kMaxPackSegs];
+  for (int i = 0; i < nseg; ++i)
+    wins[i] = {p.lin_kv + (size_t)offs[i] * kHead, p.lin_sc + (size_t)offs[i] * (kHead / 32), -1, 0};
   cs_after(p, st, 0);
-  attn::kv_write(U(p.kvx), U(w.kv_norm), p.pos, tab, win0, nullptr, M0, p.cs);
-  attn::kv_write(U(p.kvx) + (size_t)M0 * kHead, U(w.kv_norm), p.pos + M0, tab, win1, nullptr, M1, p.cs);
+  for (int i = 0; i < nseg; ++i)
+    attn::kv_write(U(p.kvx) + (size_t)offs[i] * kHead, U(w.kv_norm), p.pos + offs[i], tab, wins[i], nullptr, lens[i],
+                   p.cs);
   if (ncomp) {
     const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
-    const KvSrc k0 = slot_kv(s0, kv_slot(L));
-    const KvSrc k1 = slot_kv(s1, kv_slot(L));
-    dsk::compressor_emit_p(p.ckvf, p.cscf, p.pos, M0, cw, attn::CompressorCarry{k0.carry_kv, k0.carry_sc}, rope_yarn,
-                           k0.compressed(), k0.keys(), p.cs);
-    dsk::compressor_emit_p(p.ckvf + (size_t)M0 * kHead, p.cscf + (size_t)M0 * kHead, p.pos + M0, M1, cw,
-                           attn::CompressorCarry{k1.carry_kv, k1.carry_sc}, rope_yarn, k1.compressed(), k1.keys(), p.cs);
+    for (int i = 0; i < nseg; ++i) {
+      const KvSrc ki = slot_kv(slots[i], kv_slot(L));
+      dsk::compressor_emit_p(p.ckvf + (size_t)offs[i] * kHead, p.cscf + (size_t)offs[i] * kHead, p.pos + offs[i],
+                             lens[i], cw, attn::CompressorCarry{ki.carry_kv, ki.carry_sc}, rope_yarn, ki.compressed(),
+                             ki.keys(), p.cs);
+    }
+  }
+  if (pack_toa_a2a) {
+    // Overlap 1x local w.wqb + alltoall_rows on st with kv_write + compressor_emit_p on p.cs!
+    const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.o, kQ};
+    dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
+    constexpr size_t rb = (size_t)kQ * sizeof(bf16);
+    const comm::A2aSeg q_a2a{p.o, rb, p.q, rb, rb};
+    comm::alltoall_rows(ch, &q_a2a, 1, Q, st, kRsBlocks);
+    rs_join(p, st);
+    if (idx_src(L)) {
+      k_pair_idx_fill<<<M, 128, 0, st>>>(p.pos, M, ratio_of(L), p.topk[idx_slot(L)]);
+      CUDA_CHECK(cudaGetLastError());
+    }
+    cs_after(p, st, 0);
+    for (int i = 0; i < nseg; ++i)
+      ring_copy(L, 0, lens[i], 0, false, p.cs, ring_kv0[L] + units[i] * kRingKvBytes,
+                ring_sc0[L] + units[i] * kRingScBytes, offs[i]);
+    if (n > 0) {
+      const int kmax = L < 2 ? 0 : kIdxTopk;
+      const int* tk = L < 2 ? nullptr : p.topk[idx_slot(index_source(L))];
+      for (int i = 0; i < nseg; ++i) {
+        const int lo = std::max(r0, offs[i]);
+        const int hi = std::min(r0 + n, offs[i] + lens[i]);
+        if (hi <= lo) continue;
+        const int loc = lo - r0, cnt = hi - lo;
+        const attn::Compressed ckvi =
+            L < 2 ? attn::Compressed{nullptr, nullptr, 0} : slot_kv(slots[i], kv_slot(kv_source(L))).compressed();
+        dsk::sparse_attn_p64(U(p.q) + (size_t)loc * kQ, (size_t)Q * kQ, p.pos + lo, cnt, tab, wins[i], ckvi,
+                             tk ? tk + (size_t)lo * kIdxTopk : nullptr, kmax, g.sink, U(p.o) + (size_t)loc * kQ, st, 0,
+                             nullptr, nullptr);
+      }
+    }
+    rs_join(p, st);
+    const comm::A2aSeg o_a2a{p.o, rb, p.q, rb, rb};
+    comm::alltoall_rows(ch, &o_a2a, 1, Q, st, kRsBlocks);
+    dsk::gemm_woa_p(p.q, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
+    local_wob_rs_p(L, M, false, false);
+    return;
+  }
+  if (pack_toa) {
+    // Exact TOA-matched fallback path when tp8_pf_toa_a2a is disabled: bit-identical to solo TOA attention_p.
+    if (n > 0) {
+      attn::q_norm(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.qr), n, st);
+      dsk::act_quant(p.qr, n, kQLora, p.qq + (size_t)r0 * kQLora, p.qs + (size_t)r0 * (kQLora / 32), st);
+      const size_t wqb_b = (size_t)kQ * kQLora, sqb_b = (size_t)(kQ / 32) * (kQLora / 32);
+      const uint8_t* const qq_loc = p.qq + (size_t)r0 * kQLora;
+      const uint8_t* const qs_loc = p.qs + (size_t)r0 * (kQLora / 32);
+      for (int k = 0; k < kRanks; ++k) {
+        const dsk::Fp8Seg qseg{g.wqb + k * wqb_b, g.sqb + k * sqb_b, p.q + (size_t)k * n * kQ, kQ};
+        dsk::gemm_fp8_p(qq_loc, qs_loc, n, &qseg, 1, kQLora, st);
+      }
+    }
+    rs_join(p, st);
+    if (idx_src(L)) {
+      k_pair_idx_fill<<<M, 128, 0, st>>>(p.pos, M, ratio_of(L), p.topk[idx_slot(L)]);
+      CUDA_CHECK(cudaGetLastError());
+    }
+    cs_after(p, st, 0);
+    for (int i = 0; i < nseg; ++i)
+      ring_copy(L, 0, lens[i], 0, false, p.cs, ring_kv0[L] + units[i] * kRingKvBytes,
+                ring_sc0[L] + units[i] * kRingScBytes, offs[i]);
+    if (n > 0) {
+      const int kmax = L < 2 ? 0 : kIdxTopk;
+      const int* tk = L < 2 ? nullptr : p.topk[idx_slot(index_source(L))];
+      for (int i = 0; i < nseg; ++i) {
+        const int lo = std::max(r0, offs[i]);
+        const int hi = std::min(r0 + n, offs[i] + lens[i]);
+        if (hi <= lo) continue;
+        const int loc = lo - r0, cnt = hi - lo;
+        const attn::Compressed ckvi =
+            L < 2 ? attn::Compressed{nullptr, nullptr, 0} : slot_kv(slots[i], kv_slot(kv_source(L))).compressed();
+        dsk::sparse_attn_p64(U(p.q) + (size_t)loc * kQ, (size_t)n * kQ, p.pos + lo, cnt, tab, wins[i], ckvi,
+                             tk ? tk + (size_t)lo * kIdxTopk : nullptr, kmax, g.sink, U(p.o) + (size_t)loc * kQ, st, 0,
+                             nullptr, nullptr);
+      }
+      const size_t woa_b = (size_t)kOPart * kWoaK, soa_b = (size_t)(kOPart / 32) * (kWoaK / 32);
+      for (int k = 0; k < kRanks; ++k) {
+        dsk::gemm_woa_p(p.o + (size_t)k * n * kQ, n, g.woa + k * woa_b, g.soa + k * soa_b, kOPart, kWoaK, kOGroupRows,
+                        nullptr, p.oq, p.os, st);
+        const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
+                               p.part + (size_t)k * Q * kDim, kDim};
+        dsk::gemm_fp8_p(p.oq, p.os, n, &bseg, 1, kOPart, st);
+      }
+      dsk::sum4_bf16_p(p.part, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st);
+      boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+    }
+    rs_join(p, st);
+    return;
   }
   attn::q_norm(U(p.qa), U(w.q_norm), U(p.qr), M, st);
   dsk::act_quant(p.qr, M, kQLora, p.qq, p.qs, st);
@@ -1334,19 +1488,24 @@ void Model::Impl::attention_p_pair(int L, int s0, int M0, int s1, int M1) {
   }
   const int kmax = L < 2 ? 0 : kIdxTopk;
   const int* tk = L < 2 ? nullptr : p.topk[idx_slot(index_source(L))];
-  const attn::Compressed ckv0 = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : slot_kv(s0, kv_slot(kv_source(L))).compressed();
-  const attn::Compressed ckv1 = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : slot_kv(s1, kv_slot(kv_source(L))).compressed();
-  dsk::sparse_attn_p(U(p.q), p.pos, M0, tab, win0, ckv0, tk, kmax, w.sink, U(p.o), st, 0);
-  dsk::sparse_attn_p(U(p.q) + (size_t)M0 * kQ, p.pos + M0, M1, tab, win1, ckv1,
-                     tk ? tk + (size_t)M0 * kIdxTopk : nullptr, kmax, w.sink, U(p.o) + (size_t)M0 * kQ, st, 0);
+  for (int i = 0; i < nseg; ++i) {
+    const attn::Compressed ckvi =
+        L < 2 ? attn::Compressed{nullptr, nullptr, 0} : slot_kv(slots[i], kv_slot(kv_source(L))).compressed();
+    dsk::sparse_attn_p(U(p.q) + (size_t)offs[i] * kQ, p.pos + offs[i], lens[i], tab, wins[i], ckvi,
+                       tk ? tk + (size_t)offs[i] * kIdxTopk : nullptr, kmax, w.sink, U(p.o) + (size_t)offs[i] * kQ, st,
+                       0);
+  }
   cs_after(p, st, 0);
-  ring_copy(L, 0, M0, 0, false, p.cs, ring_kv0[L] + u0 * kRingKvBytes, ring_sc0[L] + u0 * kRingScBytes, 0);
-  ring_copy(L, 0, M1, 0, false, p.cs, ring_kv0[L] + u1 * kRingKvBytes, ring_sc0[L] + u1 * kRingScBytes, M0);
+  for (int i = 0; i < nseg; ++i)
+    ring_copy(L, 0, lens[i], 0, false, p.cs, ring_kv0[L] + units[i] * kRingKvBytes,
+              ring_sc0[L] + units[i] * kRingScBytes, offs[i]);
   dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
   {
     const bool has_wp = has_wave_probe(opt.wave_probe, L);
     const PfWoPlan pair_plan = resolve_pf_wo_plan(p.toa, L, -1, M, Q, n, ch.cap, p.cap, has_wp, true);
-    const int wob_lim = pf_local_wob256() ? 256 : 128;
+    const int wob_lim = model::pf_pack4()
+                            ? 512
+                            : ((pf_local_wob256() || model::pf_pair127()) ? 256 : 128);
     if (pf_local_wob() && M >= 1 && M <= wob_lim && !pair_plan.ab && !has_wp) {
       local_wob_rs_p(L, M, true, false);
       return;
@@ -1406,7 +1565,8 @@ void Model::Impl::local_wob_rs_p(int L, int M, bool do_rs_join, bool prof) {
     boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
 }
 
-bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int* term_rows, int term_n) {
+bool Model::Impl::ffn_p(int L, int M, const int* bos_rows, int n_bos, bool allow_pre_engram, const int* term_rows,
+                        int term_n) {
   NVTX_RANGE("ffn L%02d", L);
   if (term_n == 0 && L == kLayers - 1 && pf_skip39() && feat_dir().empty() &&
       !has_wave_probe(opt.wave_probe, L)) {
@@ -1420,10 +1580,12 @@ bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int
   dsk::MoePCfg mc;
   mc.dmr = dsk::moe_down_p24a_dmr_can(ch, M, Q, &mc.hq_perm);
   const PfWoPlan plan = resolve_pf_wo_plan(p.toa, L, -1, M, Q, n, ch.cap, p.cap, has_wave_probe(opt.wave_probe, L),
-                                           bos2 >= 0);
+                                           n_bos > 0);
   bool do_last39 = false;
-  if (pf_last39() && L == kLayers - 1 && term_rows && term_n >= 1 && term_n <= 2 &&
-      M > term_n && M <= 256 && !plan.ab && !mc.dmr && feat_dir().empty() &&
+  const int max_last39_n = model::pf_pack4() ? Model::kMaxPackSegs : 2;
+  const int max_last39_m = model::pf_pack4() ? 512 : 256;
+  if (pf_last39() && L == kLayers - 1 && term_rows && term_n >= 1 && term_n <= max_last39_n &&
+      M > term_n && M <= max_last39_m && !plan.ab && !mc.dmr && feat_dir().empty() &&
       !has_wave_probe(opt.wave_probe, L) && dsk::moe_prefill_fuses(M) && dsk::moe_prefill_fuses(term_n) &&
       term_n <= Q) {
     static const int pf_sm_chk = std::getenv("DSGB10_PF_SMALL") ? std::atoi(std::getenv("DSGB10_PF_SMALL")) : 1;
@@ -1465,11 +1627,16 @@ bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int
         if (w.gate_bias_non_bos && p.a_cur + r0 + off == 0)
           dsk::router_topk(p.gl + (size_t)off * kExperts, w.gate_bias, 1, kExperts, ridx_h + (size_t)rank * Qh * kTopK,
                            rwts_h + (size_t)rank * Qh * kTopK, kRouteScale, st);
-        if (w.gate_bias_non_bos && bos2 >= r0 + off && bos2 < r0 + off + nh) {
-          const int j = bos2 - (r0 + off);
-          dsk::router_topk(p.gl + (size_t)(off + j) * kExperts, w.gate_bias, 1, kExperts,
-                           ridx_h + (size_t)(rank * Qh + j) * kTopK, rwts_h + (size_t)(rank * Qh + j) * kTopK,
-                           kRouteScale, st);
+        if (w.gate_bias_non_bos && bos_rows && n_bos > 0) {
+          for (int bi = 0; bi < n_bos; ++bi) {
+            const int b = bos_rows[bi];
+            if (b > 0 && b >= r0 + off && b < r0 + off + nh) {
+              const int j = b - (r0 + off);
+              dsk::router_topk(p.gl + (size_t)(off + j) * kExperts, w.gate_bias, 1, kExperts,
+                               ridx_h + (size_t)(rank * Qh + j) * kTopK, rwts_h + (size_t)(rank * Qh + j) * kTopK,
+                               kRouteScale, st);
+            }
+          }
         }
         if (!img_span.empty() && gb_vl)
           img_runs(p.a_cur + r0 + off, nh, [&](size_t, int i0, int i1) {
@@ -1606,12 +1773,19 @@ bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int
     }
     return false;
   }
-  // Overlap the 99% payload all-gather (yq, ys, ready on entry) on p.cs with gate + router_topk on st.
+  // Overlap the 99% payload all-gather (yq, ys, ready on entry) on p.cs with gate + router_topk on st,
+  // or for TP=8 small-M (M < 64) run gate+router first and merge ag_y+ag_r into one 4-segment collective.
   if (prof) pev_rec(5, st);
-  cs_after(p, st, 0);
-  const comm::AgSeg ag_y[2] = {{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
-                               {p.ys + (size_t)r0 * (kDim / 32), p.ys, (size_t)Q * (kDim / 32)}};
-  comm::allgather_multi(ch, ag_y, 2, p.cs, kRsBlocks);
+  static const bool pf_sh_ov =
+      std::getenv("DSGB10_PF_SH_OVERLAP") && std::atoi(std::getenv("DSGB10_PF_SH_OVERLAP")) != 0;
+  const bool merge_ag_yr = (model::pf_small_opt() && M < 64);
+  const bool run_sh_ov = pf_sh_ov && !do_last39 && !merge_ag_yr;
+  if (!merge_ag_yr) {
+    cs_after(p, st, 0);
+    const comm::AgSeg ag_y[2] = {{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
+                                 {p.ys + (size_t)r0 * (kDim / 32), p.ys, (size_t)Q * (kDim / 32)}};
+    comm::allgather_multi(ch, ag_y, 2, p.cs, kRsBlocks);
+  }
   if (n > 0) {
     dsk::gemm_bf16_p(p.y, n, w.gate, kExperts, kDim, p.gl, st);
     const float* gb = w.gate_bias_non_bos ? w.gate_bias_non_bos : w.gate_bias;
@@ -1621,28 +1795,38 @@ bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int
     if (w.gate_bias_non_bos && p.a_cur + r0 == 0)
       dsk::router_topk(p.gl, w.gate_bias, 1, kExperts, p.ridx + (size_t)r0 * kTopK, p.rwts + (size_t)r0 * kTopK,
                        kRouteScale, st);
-    if (w.gate_bias_non_bos && bos2 >= r0 && bos2 < r0 + n)
-      dsk::router_topk(p.gl + (size_t)(bos2 - r0) * kExperts, w.gate_bias, 1, kExperts,
-                       p.ridx + (size_t)bos2 * kTopK, p.rwts + (size_t)bos2 * kTopK, kRouteScale, st);
+    if (w.gate_bias_non_bos && bos_rows && n_bos > 0) {
+      for (int bi = 0; bi < n_bos; ++bi) {
+        const int b = bos_rows[bi];
+        if (b > 0 && b >= r0 && b < r0 + n)
+          dsk::router_topk(p.gl + (size_t)(b - r0) * kExperts, w.gate_bias, 1, kExperts,
+                           p.ridx + (size_t)b * kTopK, p.rwts + (size_t)b * kTopK, kRouteScale, st);
+      }
+    }
     if (!img_span.empty() && gb_vl)  // vision: image-span rows route with the VL bias (model.py Gate)
       img_runs(p.a_cur + r0, n, [&](size_t, int i0, int i1) {
         dsk::router_topk(p.gl + (size_t)i0 * kExperts, gb_vl, i1 - i0, kExperts,
                          p.ridx + (size_t)(r0 + i0) * kTopK, p.rwts + (size_t)(r0 + i0) * kTopK, kRouteScale, st);
       });
   }
-  rs_join(p, st);
-  static const bool pf_sh_ov =
-      std::getenv("DSGB10_PF_SH_OVERLAP") && std::atoi(std::getenv("DSGB10_PF_SH_OVERLAP")) != 0;
-  const bool run_sh_ov = pf_sh_ov && !do_last39;
-  if (run_sh_ov) {
-    // Launch shared expert on p.cs right after ag_y finishes (needs only p.yq/p.ys), overlapping ag_r + bucketing + routed up!
-    mc.phases = 2;
-    dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, p.cs, mc);
+  if (merge_ag_yr) {
+    const comm::AgSeg ag_yr[4] = {{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
+                                  {p.ys + (size_t)r0 * (kDim / 32), p.ys, (size_t)Q * (kDim / 32)},
+                                  {p.ridx + (size_t)r0 * kTopK, p.ridx, (size_t)Q * kTopK * 4},
+                                  {p.rwts + (size_t)r0 * kTopK, p.rwts, (size_t)Q * kTopK * 4}};
+    comm::allgather_multi(ch, ag_yr, 4, st, kRsBlocks);
+  } else {
+    rs_join(p, st);
+    if (run_sh_ov) {
+      // Launch shared expert on p.cs right after ag_y finishes (needs only p.yq/p.ys), overlapping ag_r + bucketing + routed up!
+      mc.phases = 2;
+      dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, p.cs, mc);
+    }
+    // gather the small router outputs (ridx, rwts)
+    const comm::AgSeg ag_r[2] = {{p.ridx + (size_t)r0 * kTopK, p.ridx, (size_t)Q * kTopK * 4},
+                                 {p.rwts + (size_t)r0 * kTopK, p.rwts, (size_t)Q * kTopK * 4}};
+    comm::allgather_multi(ch, ag_r, 2, st);
   }
-  // gather the small router outputs (ridx, rwts)
-  const comm::AgSeg ag_r[2] = {{p.ridx + (size_t)r0 * kTopK, p.ridx, (size_t)Q * kTopK * 4},
-                               {p.rwts + (size_t)r0 * kTopK, p.rwts, (size_t)Q * kTopK * 4}};
-  comm::allgather_multi(ch, ag_r, 2, st);
   if (prof) pev_rec(6, st);
 #ifdef DSGB10_NVTX
   if (route_dump_dir() && rank == 0) dump_routes(p, L, M, st);
@@ -1717,12 +1901,18 @@ bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int
     if (g < 1 || kDim % g != 0 || (kDim / g) % 128 != 0) g = kColGroups;
     return g;
   }();
+  bool rs_fused_bf16 = false;
   if (dmr) {
     // Already completed Direct-MR banded W2 + RS directly into BF16 p.sub!
   } else if (pf_sm && fuses && !p24a && M <= 256) {
     mc.phases = 8 | 16, mc.col0 = 0, mc.cols = kDim;
     dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, ymoe_use, st, mc);
-    comm::reduce_scatter_rows_f32(ch, ymoe_use, kDim, ysum_use, kDim, Q, kDim, st, kCombRsBlocks);
+    if (model::pf_small_opt()) {
+      comm::reduce_scatter_rows_f32_bf16(ch, ymoe_use, kDim, p.sub, kDim, Q, kDim, st, kCombRsBlocks, n);
+      rs_fused_bf16 = true;
+    } else {
+      comm::reduce_scatter_rows_f32(ch, ymoe_use, kDim, ysum_use, kDim, Q, kDim, st, kCombRsBlocks);
+    }
   } else {
     const int ng = (p24a && (kDim / pf_cgroups) % 256 != 0) ? kColGroups : pf_cgroups;
     const int gcols = kDim / ng;
@@ -1740,7 +1930,7 @@ bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int
   }
   if (prof) pev_rec(8, st);
   if (n == 0) return false;
-  if (fuses) ops::f32_to_bf16(ysum_use, p.sub, n * kDim, st);
+  if (fuses && !rs_fused_bf16) ops::f32_to_bf16(ysum_use, p.sub, n * kDim, st);
   // the boundary: x and the next layer's attention input, unless Engram changes x first; after the last
   // layer only the head's collapse
   const int nL = L + 1 < kLayers && !(engram_layer(L + 1) && store) ? L + 1 : -1;
@@ -2030,7 +2220,7 @@ bool Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
     attention_p(L, s, M, snaps, s);
     if (L == kLayers - 1) {
       const int tr = M - 1;
-      last39 = ffn_p(L, M, -1, true, &tr, 1);
+      last39 = ffn_p(L, M, nullptr, 0, true, &tr, 1);
     } else {
       ffn_p(L, M);
     }
@@ -2188,14 +2378,26 @@ uint64_t Model::Impl::prefill_paired(int a, int M, const Sampling* sp, int handl
     const LayerW& w = lw[L];
     const bool next_is_engram = L + 1 < kLayers && engram_layer(L + 1) && store;
     const int nL = L + 1 < kLayers && !next_is_engram ? L + 1 : -1;
-    // Overlap sh_w2(C0) + sh(C1) (~3.4 ms) (+ C0 Engram wait/AG on L00/L13) on p.cs behind 20 ms up2x on st!
+    // Overlap sh_w2(C0) + sh(C1) (~3.4 ms) (+ C0 Engram wait/AG on L00/L13) on p.cs behind up2x on st!
+    // Issue RDMA Engram pre-AG BEFORE sh_w2+sh1 on p.cs so the network transfer runs concurrently
+    // with 48-SM up2x instead of queueing behind GPU-contended shared-expert GEMMs.
     cs_after(p, st, 0);
-    dsk::moe_prefill_paired_shared_part(yq0, ys0, M0, M1, 3, kExperts, w.moe, p.moe_ws, p.cs);
-    if (next_is_engram) {
-      const int ne = engram_index(L + 1);
-      ops::wait_seq(&p.e_done[2 * set0 + ne], &p.e_wait[2 * set0 + ne], p.cs);
-      comm::allgather(ch, p.e_send[set0][ne], p.e_gath, p.e_seg[set0][ne], p.cs);
-      p.e_ag_prepped = L + 1;
+    if (model::v18_on()) {
+      if (next_is_engram) {
+        const int ne = engram_index(L + 1);
+        ops::wait_seq(&p.e_done[2 * set0 + ne], &p.e_wait[2 * set0 + ne], p.cs);
+        comm::allgather(ch, p.e_send[set0][ne], p.e_gath, p.e_seg[set0][ne], p.cs);
+        p.e_ag_prepped = L + 1;
+      }
+      dsk::moe_prefill_paired_shared_part(yq0, ys0, M0, M1, 3, kExperts, w.moe, p.moe_ws, p.cs);
+    } else {
+      dsk::moe_prefill_paired_shared_part(yq0, ys0, M0, M1, 3, kExperts, w.moe, p.moe_ws, p.cs);
+      if (next_is_engram) {
+        const int ne = engram_index(L + 1);
+        ops::wait_seq(&p.e_done[2 * set0 + ne], &p.e_wait[2 * set0 + ne], p.cs);
+        comm::allgather(ch, p.e_send[set0][ne], p.e_gath, p.e_seg[set0][ne], p.cs);
+        p.e_ag_prepped = L + 1;
+      }
     }
     dsk::moe_prefill_paired_up(yq0, ys0, M0, M1, ridx0, rwts0, kExperts, w.moe, p.moe_ws, st, nullptr, hq_perm0,
                                true, true);
@@ -2293,7 +2495,8 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   const bool last_slice = (l1 == L_max);
   if (!last_slice && sp) die("model: prefill intermediate slice [%d, %d) cannot sample", l0, l1);
   drain();  // the decode buffers and the Engram sets are free; earlier steps' state is in place
-  kv_ensure(cur_slot, a + kRanks * q_rows(M));  // the all-gathers write whole parts per rank
+  const int Q_eff = model::pf_small_opt() ? q_rows_small(M) : q_rows(M);
+  kv_ensure(cur_slot, a + kRanks * Q_eff);  // the all-gathers write whole parts per rank
   dsk::prefill_tune_poll();  // DSGB10_PF_TUNE=@FILE
   int set = -1;
   std::vector<std::pair<int, uint8_t*>> snaps;
@@ -2311,7 +2514,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       if (s <= a || s > a + M || s < kSnapRows) die("model: snapshot at %d outside (%d, %d]", s, a, a + M);
       if (uint8_t* b = state_snap_buf(handle, s)) snaps.emplace_back(s, b);  // none: the store had no room
     }
-    p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
+    p.rq = Q_eff, p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
     // Use the common command, never the rank-local subset with allocated buffers.
     if (p.swa_boundary) p.swa = SwaGather::plan(a, M, p.rq, snap_pos, pf_ab_ragged(), pf_swa_cover());
     if (!last_slice) {
@@ -2335,7 +2538,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     }
     set = p.sl_set;
     snaps = p.sl_snaps;
-    p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
+    p.rq = Q_eff, p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
     p.a_cur = a;
     p.sl_next_L = l1;
   }
@@ -2379,12 +2582,12 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     if (L == kLayers - 1) {
       if (sp) {
         const int tr = M - 1;
-        last39 = ffn_p(L, M, -1, false, &tr, 1);
+        last39 = ffn_p(L, M, nullptr, 0, false, &tr, 1);
       } else {
-        ffn_p(L, M, -1, false, nullptr, 0);
+        ffn_p(L, M, nullptr, 0, false, nullptr, 0);
       }
     } else {
-      ffn_p(L, M, -1, L + 1 < l1);
+      ffn_p(L, M, nullptr, 0, L + 1 < l1);
     }
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
@@ -2439,42 +2642,64 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   return n;
 }
 
-void Model::Impl::prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int s1, int M1, int h1,
-                               const Sampling* sp1, int lbeg, int lend, uint64_t* out0, uint64_t* out1) {
-  if (out0) *out0 = ~0ull;
-  if (out1) *out1 = ~0ull;
-  if (!bound) die("model: prefill_pair before bind");
+void Model::Impl::prefill_pack(const Model::PackSeg* segs, int nseg, int lbeg, int lend, uint64_t* outs,
+                               int* out_rows) {
+  static_assert(Model::kMaxPackSegs <= ops::kInSlots && Model::kMaxPackSegs <= ops::kOutSlots,
+                "kMaxPackSegs must fit in step ring");
+  if (nseg < 2 || nseg > Model::kMaxPackSegs) die("model: prefill_pack bad nseg=%d", nseg);
+  if (outs)
+    for (int i = 0; i < nseg; ++i) outs[i] = ~0ull;
+  if (!bound) die("model: prefill_pack before bind");
+  const int max_nseg = model::pf_pack4() ? Model::kMaxPackSegs : 2;
+  if (nseg > max_nseg) die("model: prefill_pack nseg=%d exceeds max=%d", nseg, max_nseg);
   dsk::l2pf_tune_poll();
   prefill_alloc();
   Prefill& p = *pf;
-  if (s0 < 0 || s0 >= nslots || s1 < 0 || s1 >= nslots || s0 == s1)
-    die("model: prefill_pair bad slots %d, %d", s0, s1);
-  if (h0 >= 0 && h1 >= 0 && h0 == h1)
-    die("model: prefill_pair duplicate handle %d", h0);
-  const int M = M0 + M1;
-  if (M0 < 9 || M0 > 63 || M1 < 9 || M1 > 63 || M > p.cap || M0 > slot_ctx_[s0] || M1 > slot_ctx_[s1])
-    die("model: prefill_pair bad lengths %d, %d", M0, M1);
-  const int u0 = unit_of[s0], u1 = unit_of[s1];
-  if (u0 == u1) die("model: prefill_pair shared unit %d", u0);
-  const auto& hist0 = hist_of(u0);
-  const auto& hist1 = hist_of(u1);
-  if ((int)hist0.size() < M0 || (int)hist1.size() < M1)
-    die("model: prefill_pair history too short");
+  const int max_seg = model::pf_pair127() ? 127 : 63;
+  int slots[Model::kMaxPackSegs], lens[Model::kMaxPackSegs], handles[Model::kMaxPackSegs];
+  int units[Model::kMaxPackSegs], offs[Model::kMaxPackSegs];
+  const Sampling* sps[Model::kMaxPackSegs];
+  int M = 0;
+  for (int i = 0; i < nseg; ++i) {
+    slots[i] = segs[i].slot;
+    lens[i] = segs[i].rows;
+    handles[i] = segs[i].handle;
+    sps[i] = segs[i].sp;
+    if (slots[i] < 0 || slots[i] >= nslots) die("model: prefill_pack bad slot %d", slots[i]);
+    if (lens[i] < 9 || lens[i] > max_seg || lens[i] > slot_ctx_[slots[i]])
+      die("model: prefill_pack bad length %d for seg %d", lens[i], i);
+    if ((lens[i] >= 64) != (lens[0] >= 64))
+      die("model: prefill_pack mixed TOA buckets (%d vs %d)", lens[0], lens[i]);
+    units[i] = unit_of[slots[i]];
+    for (int j = 0; j < i; ++j) {
+      if (slots[i] == slots[j]) die("model: prefill_pack duplicate slot %d", slots[i]);
+      if (handles[i] >= 0 && handles[j] >= 0 && handles[i] == handles[j])
+        die("model: prefill_pack duplicate handle %d", handles[i]);
+      if (units[i] == units[j]) die("model: prefill_pack shared unit %d", units[i]);
+    }
+    if ((int)hist_of(units[i]).size() < lens[i]) die("model: prefill_pack history too short for seg %d", i);
+    offs[i] = M;
+    M += lens[i];
+  }
+  if (M > p.cap) die("model: prefill_pack total M=%d > cap=%d", M, p.cap);
   const bool sliced = (lbeg != 0 || lend != 0);
   const int l0 = sliced ? lbeg : 0;
   const int l1 = sliced ? lend : kLayers;
-  if (l0 < 0 || l0 >= l1 || l1 > kLayers) die("model: prefill_pair bad slice [%d, %d)", l0, l1);
+  if (l0 < 0 || l0 >= l1 || l1 > kLayers) die("model: prefill_pack bad slice [%d, %d)", l0, l1);
   const bool first_slice = (l0 == 0);
   const bool last_slice = (l1 == kLayers);
-  if (!last_slice && (sp0 || sp1)) die("model: prefill_pair intermediate slice cannot sample");
+  if (nseg > 2 && (!first_slice || !last_slice)) die("model: prefill_pack nseg=%d must be unsliced", nseg);
+  if (!last_slice)
+    for (int i = 0; i < nseg; ++i)
+      if (sps[i]) die("model: prefill_pack intermediate slice cannot sample");
   drain();
-  kv_ensure(s0, M0), kv_ensure(s1, M1);
+  for (int i = 0; i < nseg; ++i) kv_ensure(slots[i], lens[i]);
   dsk::prefill_tune_poll();
   int set = -1;
   if (first_slice) {
-    if (p.sl_active) die("model: prefill_pair start while slice active");
+    if (p.sl_active) die("model: prefill_pack start while slice active");
     set = 1 - p.e_last;
-    prefill_engram_pair(u0, M0, u1, M1, set);
+    prefill_engram_pack(units, lens, nseg, set);
     p.e_last = set;
     p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
     if (!last_slice) {
@@ -2482,24 +2707,23 @@ void Model::Impl::prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int 
       p.sl_pair = true;
       p.sl_ced = false;
       p.sl_replay = false;
-      p.sl_slot = s0, p.sl_slot2 = s1;
-      p.sl_handle = h0, p.sl_handle2 = h1;
-      p.sl_a = 0, p.sl_M = M, p.sl_M1 = M0, p.sl_M2 = M1;
+      p.sl_slot = slots[0], p.sl_slot2 = slots[1];
+      p.sl_handle = handles[0], p.sl_handle2 = handles[1];
+      p.sl_a = 0, p.sl_M = M, p.sl_M1 = lens[0], p.sl_M2 = lens[1];
       p.sl_next_L = l1;
       p.sl_set = set;
     }
-    std::memcpy(p.tok_h, hist0.data(), (size_t)M0 * 4);
-    std::memcpy(p.tok_h + M0, hist1.data(), (size_t)M1 * 4);
+    for (int i = 0; i < nseg; ++i)
+      std::memcpy(p.tok_h + offs[i], hist_of(units[i]).data(), (size_t)lens[i] * 4);
     p.a_cur = 0;
     CUDA_CHECK(cudaMemcpyAsync(p.tok, p.tok_h, (size_t)M * 4, cudaMemcpyHostToDevice, st));
-    ops::iota(p.pos, 0, M0, st);
-    ops::iota(p.pos + M0, 0, M1, st);
+    for (int i = 0; i < nseg; ++i) ops::iota(p.pos + offs[i], 0, lens[i], st);
     if (p.n > 0) ops::embed(embed, p.tok + p.r0, p.n, p.x, p.pm, st);
     p.ced_end = -1;
   } else {
-    if (!p.sl_active || !p.sl_pair || p.sl_slot != s0 || p.sl_slot2 != s1 || p.sl_handle != h0 ||
-        p.sl_handle2 != h1 || p.sl_M1 != M0 || p.sl_M2 != M1 || p.sl_next_L != l0)
-      die("model: prefill_pair resume mismatch");
+    if (!p.sl_active || !p.sl_pair || p.sl_slot != slots[0] || p.sl_slot2 != slots[1] || p.sl_handle != handles[0] ||
+        p.sl_handle2 != handles[1] || p.sl_M1 != lens[0] || p.sl_M2 != lens[1] || p.sl_next_L != l0)
+      die("model: prefill_pack resume mismatch");
     set = p.sl_set;
     p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
     p.a_cur = 0;
@@ -2515,20 +2739,20 @@ void Model::Impl::prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int 
     }
     if (fresh && p.n > 0)
       boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
-    if (spec) spec_prefill_hidden_pair(L, M0, M1);
-    attention_p_pair(L, s0, M0, s1, M1);
+    if (spec) spec_prefill_hidden_pack(L, lens, nseg);
+    attention_p_pack(L, slots, lens, nseg);
     if (L == kLayers - 1) {
-      int tr[2], tn = 0;
-      if (sp0) tr[tn++] = M0 - 1;
-      if (sp1) tr[tn++] = M0 + M1 - 1;
-      last39 = ffn_p(L, M, M0, true, tn ? tr : nullptr, tn);
+      int tr[Model::kMaxPackSegs], tn = 0;
+      for (int i = 0; i < nseg; ++i)
+        if (sps[i]) tr[tn++] = offs[i] + lens[i] - 1;
+      last39 = ffn_p(L, M, offs, nseg, true, tn ? tr : nullptr, tn);
     } else {
-      ffn_p(L, M, M0);
+      ffn_p(L, M, offs, nseg);
     }
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
   if (!last_slice) {
-    if (p.e_ag_prepped >= 0) die("model: prefill_pair yielded with pending engram allgather");
+    if (p.e_ag_prepped >= 0) die("model: prefill_pack yielded with pending engram allgather");
     CUDA_CHECK(cudaEventRecord(p.ev_cs, p.cs));
     CUDA_CHECK(cudaStreamWaitEvent(st, p.ev_cs, 0));
     for (int i = 2; i <= 4; ++i) CUDA_CHECK(cudaEventRecord(ev_pf[i], st));
@@ -2538,32 +2762,91 @@ void Model::Impl::prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int 
   p.sl_pair = false;
   p.e_pos0[set] = -1;
   CUDA_CHECK(cudaEventRecord(ev_pf[2], st));
-  const Sampling* sps[2] = {sp0, sp1};
-  const int units[2] = {u0, u1};
-  const int lens[2] = {M0, M1};
-  uint64_t* outs[2] = {out0, out1};
-  for (int seg = 0; seg < 2; ++seg) {
-    if (!sps[seg]) continue;
-    const int g_last = (seg == 0) ? (M0 - 1) : (M0 + M1 - 1);
-    const int owner = g_last / p.rq, loc = g_last % p.rq;
-    const bf16* send_row = (rank == owner) ? (p.yraw + (size_t)loc * kDim) : (last39 ? p.sub : p.yraw);
-    comm::allgather(ch, send_row, p.gath, (size_t)kDim * 2, st);
-    const bf16* last = reinterpret_cast<const bf16*>(p.gath) + (size_t)owner * kDim;
+  if (out_rows)
+    for (int seg = 0; seg < nseg; ++seg) out_rows[seg] = 0;
+  int active_segs[Model::kMaxPackSegs], m_head = 0;
+  for (int seg = 0; seg < nseg; ++seg)
+    if (sps[seg]) active_segs[m_head++] = seg;
+  if (model::pf_pack_head() && m_head >= 2 && p.Q >= m_head) {
+    if (outs && !out_rows) die("model: prefill_pack batched head requires out_rows when outs is non-null");
+    comm::AgSeg ag[Model::kMaxPackSegs];
+    int owners[Model::kMaxPackSegs];
+    for (int j = 0; j < m_head; ++j) {
+      const int seg = active_segs[j];
+      const int g_last = offs[seg] + lens[seg] - 1;
+      const int owner = g_last / p.rq, loc = g_last % p.rq;
+      owners[j] = owner;
+      const bf16* send_row = (rank == owner) ? (p.yraw + (size_t)loc * kDim) : (last39 ? p.sub : p.yraw);
+      ag[j] = {send_row, reinterpret_cast<bf16*>(p.gath) + (size_t)j * kRanks * kDim, (size_t)kDim * 2};
+    }
+    comm::allgather_multi(ch, ag, m_head, st);
+    for (int j = 0; j < m_head; ++j) {
+      const bf16* src = reinterpret_cast<const bf16*>(p.gath) + ((size_t)j * kRanks + owners[j]) * kDim;
+      CUDA_CHECK(cudaMemcpyAsync(p.y + (size_t)j * kDim, src, (size_t)kDim * 2, cudaMemcpyDeviceToDevice, st));
+    }
     const uint64_t n = n_steps;
     if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
-    const auto& hh = hist_of(units[seg]);
-    const int32_t t = hh[lens[seg] - 1] < 0 ? 129264 : hh[lens[seg] - 1];
-    next_in(n, 1, lens[seg] - 1, &t, *sps[seg]);
+    int hpos[Model::kMaxPackSegs], hunits[Model::kMaxPackSegs], hslots[Model::kMaxPackSegs];
+    int32_t htoks[Model::kMaxPackSegs];
+    const Sampling* hsps[Model::kMaxPackSegs];
+    for (int r = 0; r < m_head; ++r) {
+      const int seg = active_segs[r];
+      const auto& hh = hist_of(units[seg]);
+      htoks[r] = hh[lens[seg] - 1] < 0 ? 129264 : hh[lens[seg] - 1];
+      hpos[r] = lens[seg] - 1;
+      hunits[r] = units[seg];
+      hslots[r] = slots[seg];
+      hsps[r] = sps[seg];
+    }
+    next_in_pack(n, m_head, hpos, htoks, hunits, hslots, hsps);
     ops::step_in(in_h, in_ctr, fb, in_d, st);
-    if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
-    else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
+    if (head_coded) dsk::gemv_bf16x_norm(p.y, norm_w, kNormEps, m_head, head, kVocabPart, kDim, logits, nullptr, chead, st);
+    else dsk::gemv_bf16_norm(p.y, norm_w, kNormEps, m_head, head, kVocabPart, kDim, logits, nullptr, chead, st);
     run_sample_eager(kDecodeRows);
     n_steps = n + 1;
-    if (outs[seg]) *outs[seg] = n;
+    for (int j = 0; j < m_head; ++j) {
+      const int seg = active_segs[j];
+      if (outs) outs[seg] = n;
+      if (out_rows) out_rows[seg] = j;
+    }
+  } else {
+    for (int seg = 0; seg < nseg; ++seg) {
+      if (!sps[seg]) continue;
+      const int g_last = offs[seg] + lens[seg] - 1;
+      const int owner = g_last / p.rq, loc = g_last % p.rq;
+      const bf16* send_row = (rank == owner) ? (p.yraw + (size_t)loc * kDim) : (last39 ? p.sub : p.yraw);
+      comm::allgather(ch, send_row, p.gath, (size_t)kDim * 2, st);
+      const bf16* last = reinterpret_cast<const bf16*>(p.gath) + (size_t)owner * kDim;
+      const uint64_t n = n_steps;
+      if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
+      const auto& hh = hist_of(units[seg]);
+      const int32_t t = hh[lens[seg] - 1] < 0 ? 129264 : hh[lens[seg] - 1];
+      next_in(n, 1, lens[seg] - 1, &t, *sps[seg]);
+      ops::step_in(in_h, in_ctr, fb, in_d, st);
+      if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
+      else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
+      run_sample_eager(kDecodeRows);
+      n_steps = n + 1;
+      if (outs) outs[seg] = n;
+      if (out_rows) out_rows[seg] = 0;
+    }
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[3], st));
-  if (spec) spec_prefill_accept_pair(u0, M0, u1, M1);
+  if (spec) spec_prefill_accept_pack(units, lens, nseg);
   CUDA_CHECK(cudaEventRecord(ev_pf[4], st));
+}
+
+void Model::Impl::prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int s1, int M1, int h1,
+                               const Sampling* sp1, int lbeg, int lend, uint64_t* out0, uint64_t* out1,
+                               int* out_row0, int* out_row1) {
+  const Model::PackSeg segs[2] = {{s0, M0, h0, sp0}, {s1, M1, h1, sp1}};
+  uint64_t outs[2] = {~0ull, ~0ull};
+  int rows[2] = {0, 0};
+  prefill_pack(segs, 2, lbeg, lend, outs, (out_row0 || out_row1) ? rows : nullptr);
+  if (out0) *out0 = outs[0];
+  if (out1) *out1 = outs[1];
+  if (out_row0) *out_row0 = rows[0];
+  if (out_row1) *out_row1 = rows[1];
 }
 
 uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, const std::vector<int>& snap_pos,
@@ -2633,9 +2916,9 @@ uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, 
     attention_p(L, s, M, at_end, s);
     if (L == kLayers - 1) {
       const int tr = M - 1;
-      last39 = ffn_p(L, M, -1, false, &tr, 1);
+      last39 = ffn_p(L, M, nullptr, 0, false, &tr, 1);
     } else {
-      ffn_p(L, M, -1, L + 1 < l1);
+      ffn_p(L, M, nullptr, 0, L + 1 < l1);
     }
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[2], st));
@@ -2717,8 +3000,13 @@ uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std:
 }
 
 void Model::prefill_pair(int slot0, int M0, int handle0, const Sampling* sp0, int slot1, int M1, int handle1,
-                         const Sampling* sp1, int lbeg, int lend, uint64_t* out0, uint64_t* out1) {
-  d_->prefill_pair(slot0, M0, handle0, sp0, slot1, M1, handle1, sp1, lbeg, lend, out0, out1);
+                         const Sampling* sp1, int lbeg, int lend, uint64_t* out0, uint64_t* out1,
+                         int* out_row0, int* out_row1) {
+  d_->prefill_pair(slot0, M0, handle0, sp0, slot1, M1, handle1, sp1, lbeg, lend, out0, out1, out_row0, out_row1);
+}
+
+void Model::prefill_pack(const PackSeg* segs, int nseg, int lbeg, int lend, uint64_t* outs, int* out_rows) {
+  d_->prefill_pack(segs, nseg, lbeg, lend, outs, out_rows);
 }
 
 uint64_t Model::prefill_ced_replay(int P, const Sampling& sp, int handle, const std::vector<int>& snaps,

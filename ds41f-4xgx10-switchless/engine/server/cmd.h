@@ -86,6 +86,7 @@ enum : int32_t {
   // them); their bounds (int32 lo[n], hi[n]) and rows (bf16 [rows][5120]) follow as payloads
   kCmdImages = 21,
   kCmdPrefillPair = 22,  // two-session segmented cold exact prefill (DSGB10_PF_SEGMENT=2)
+  kCmdPrefillPack = 23,  // multi-session segmented cold exact prefill (2..4 segments on TP=8)
 };
 // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md). kPfFresh: the chunk does not go on from the prefill
 // chunk issued before it (Model::prefill_fresh): the first chunk of a read, or one after another read's chunk
@@ -115,6 +116,12 @@ struct Cmd {
   int32_t pf_lbeg = 0, pf_lend = 0;  // kCmdPrefill: layer slice [pf_lbeg, pf_lend); (0, 0) = unsliced
   int32_t slot2 = -1, rows2 = 0, handle2 = -1;  // kCmdPrefillPair: second segment
   model::Sampling sp2{};
+  int32_t pack_n = 0;  // kCmdPrefillPack: 2..4 cold exact segments (TP=8)
+  uint32_t pack_sample_mask = 0;
+  int32_t pack_slot[model::Model::kMaxPackSegs] = {-1, -1, -1, -1};
+  int32_t pack_rows[model::Model::kMaxPackSegs] = {};
+  int32_t pack_handle[model::Model::kMaxPackSegs] = {-1, -1, -1, -1};
+  model::Sampling pack_sp[model::Model::kMaxPackSegs] = {};
   int32_t handle = -1;     // the session whose window snapshots are taken
   int32_t snap_every = 0;  // kCmdDecode: a window snapshot at every multiple of this position (0: none)
   int32_t n_snaps = 0;     // kCmdPrefill: snapshots inside the chunk; kCmdRows: after the step
@@ -158,7 +165,9 @@ model::Ctl to_ctl(const Cmd& c);
 // A prefill chunk on this rank (every rank alike): positions [pos0, pos0 + rows) of the tokens set
 // before; with kPfSample the last row is sampled (the step's number), else ~0.
 uint64_t run_prefill(model::Model& m, const Cmd& c);
-void run_prefill_pair(model::Model& m, const Cmd& c, uint64_t* out0, uint64_t* out1);
+void run_prefill_pair(model::Model& m, const Cmd& c, uint64_t* out0, uint64_t* out1,
+                      int* out_row0 = nullptr, int* out_row1 = nullptr);
+void run_prefill_pack(model::Model& m, const Cmd& c, uint64_t* outs, int* out_rows = nullptr);
 // kCmdRows on this rank: the step's number (wait() for it); the snapshots are queued behind it.
 uint64_t run_rows(model::Model& m, const Cmd& c);
 

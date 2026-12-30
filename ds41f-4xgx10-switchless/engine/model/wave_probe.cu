@@ -96,7 +96,7 @@ void Model::Impl::wave_probe(int L, int a, int M) {
   };
   auto ffn = [&](Lane& l) {
     enter(l);
-    ffn_p(L, M, -1, false);
+    ffn_p(L, M, nullptr, 0, false);
     enter(l);
   };
   auto att = [&](Lane& l) {

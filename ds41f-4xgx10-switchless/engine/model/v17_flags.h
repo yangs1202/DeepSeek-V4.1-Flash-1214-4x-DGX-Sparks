@@ -83,11 +83,12 @@ inline bool tp8_cost_v17() {
 }
 
 // Compile-time CUDA toolkit / architecture build identity for the verified sm_121a nonpositive binary32
-// expf envelope (exhaustively verified over all 2,139,095,041 inputs on CUDA 13.0 sm_121a: eps=2^-20, eta=2^-126).
+// expf envelope (exhaustively verified over all 2,139,095,041 inputs on sm_121a for CUDA 13.0 and CUDA 13.5:
+// eps=2^-20, eta=2^-126; CUDA 13.5 max_rel=1.525e-7, max_abs_sub=1.963e-45, 0 failures).
 #if defined(CUDART_VERSION)
-inline constexpr uint32_t kVerifiedExpfToolkit = (CUDART_VERSION == 13000) ? 1u : 0u;
+inline constexpr uint32_t kVerifiedExpfToolkit = (CUDART_VERSION == 13000 || CUDART_VERSION == 13050) ? 1u : 0u;
 #else
-inline constexpr uint32_t kVerifiedExpfToolkit = 1u;  // host-only TU linked into CUDA 13.0 sm_121a build
+inline constexpr uint32_t kVerifiedExpfToolkit = 1u;  // host-only TU linked into verified CUDA 13.0/13.5 sm_121a build
 #endif
 
 // Packed into RankConfig::v17_flags (must agree identically across all ranks at startup).

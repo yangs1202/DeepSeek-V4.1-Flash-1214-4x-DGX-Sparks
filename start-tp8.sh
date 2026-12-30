@@ -13,7 +13,7 @@
 # Usage:
 #   DRY_RUN=1 ./start-tp8.sh      Preview the plan (uses the example if the default file is absent)
 #   ./start-tp8.sh dry-run
-#   ./start-tp8.sh [start|restart]
+#   ./start-tp8.sh [start|restart] [--install-cuda-13-5]
 #   ./start-tp8.sh status
 #   ./start-tp8.sh stop [--forget]
 set -euo pipefail
