@@ -103,6 +103,9 @@ ENGINE_EXTRA_ARGS+=" --setenv DSGB10_FORK_FALLBACK=1"
 
 | 커밋 | 파일 | 내용 |
 |---|---|---|
+| 대응 반복 실험 | `tools/bench/tp4_overlap.py` | 세 arm 모두 `--mixed --experiment ID`로 한 창의 새 ID를 사용한다. OFF는 참조 없이, AA는 `--baseline OFF`, ON은 `--baseline OFF --control AA`로 실행한다. 이전 결과는 제외한다. 요청·출력·logprob·캐시·warmup 불일치는 즉시 중단한다. |
+| 사전 판정 기준 | `tools/bench/tp4_overlap.py` | 각 C별 3회 대응 비율을 [최소, 중앙, 최대]로 기록한다. 처리량 10% 초과 하락, TTFT 20% 초과 상승, AA의 SSE p99 20% 초과 상승은 즉시 중단한다. ON은 두 기준선 각각에 대해 매회 SSE p99 상승 5% 이내, 개별·전체 처리량 중앙 비율 ≥1, cold·warm·단문 TTFT 중앙 비율 ≤1을 요구한다. |
+| 개선 해석 | `tools/bench/tp4_overlap.py` | 각 회차 단문 4건의 중앙 TTFT를 사용한다. 모든 C에서 두 기준선 대비 3회 최저 개선율이 해당 C의 AA 최대 절대 변동보다 크고 실제 조기 진입이 확인될 때만 단문 개선 근거로 쓴다. 이 범위는 신뢰구간이 아니다. SSE 수신 간격으로 엔진 ITL을 판정하지 않는다. |
 | TP4 실험 (기본 꺼짐) | `engine/server/serve.cpp`, `weave.h` | `DSGB10_PF_NEST_CLOCK=1`은 중첩 가능한 단문이 목표 시간의 두 배 이상 기다리면 청크당 한 번만 진입을 한 레이어 앞당긴다. 이전 중첩 복귀 후 같은 기준과 직전 중첩 소요시간을 모두 채워야 한다. 다음 간격은 원래 진입 레이어부터 계산한다. 플래그를 빼고 재기동하면 기존 순서로 돌아간다. 실제 GPU 지연 상한은 보장하지 않는다. |
 | 격리 실험 | `tools/bench/tp4_overlap.py` | 전용 loopback 서버에서 C1·C2·C6·C8 디코드와 장문 입력을 겹쳐 조건별 3회 실행한다. OFF와 ON을 각각 빈 캐시에서 시작한다. ON에는 `--baseline`으로 OFF 결과를 전달한다. 동일 SSE 이벤트의 토큰은 같은 수신 시각으로 기록하며 GPU 내부 생성 간격은 측정하지 않는다. |
 | SSE 검증 | `tools/bench/tp4_overlap.py` | 요청 길이·usage completion·유효 logprob 수가 모두 일치하고 `length`와 `[DONE]`이 확인돼야 한다. 요청에 `thinking=false`를 지정하고 reasoning 0을 확인한다. 조기 EOS나 누락이 있으면 즉시 실패하고 재시도하지 않는다. 실패 시 본문 없이 프레임 수와 스키마 오류 수를 기록한다. 엔진 생성 수는 별도 엔진 로그에서 대조한다. |

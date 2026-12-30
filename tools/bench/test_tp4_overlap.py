@@ -1,6 +1,7 @@
 import copy
 import io
 import json
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -8,6 +9,60 @@ import tp4_overlap as b
 
 
 class OverlapTest(unittest.TestCase):
+    def test_paired_calibration_and_effect(self):
+        req = dict(request="q", prompt=10, cached=0, n=32, output="o", logprob="l",
+                   tps=100, ttft_ms=100, frame_ms=dict(p99=100), arrival_ms=dict(p99=100))
+        def row(i, rate, short):
+            w = b.overlap([dict(frames=[0, 1, 2, 3], tokens=[0, 1, 2, 3])], 1, 2)
+            w["decoders"][0]["tps"] = rate
+            r = dict(k=1, repeat=i, experiment="fresh", warmup_digest="warm", overlap=w,
+                     cold=req.copy(), warm=req.copy(), primes=[req.copy() for _ in range(4)],
+                     short=[dict(req, ttft_ms=short) for _ in range(4)], dec=[req.copy()],
+                     total_tps=100, combined_tps=100)
+            for key in ("overlap_frame_ms", "overlap_arrival_ms", "frame_ms", "arrival_ms"):
+                r[key] = dict(p99=100)
+            return copy.deepcopy(r)
+        off = [row(i, 100, 100) for i in (1, 2, 3)]
+        aa = [row(1, 96, 103), row(2, 102, 98), row(3, 100, 100)]
+        on = [row(i, 103, 90) for i in (1, 2, 3)]
+        for a, x in zip(off, aa):
+            b.check(a, x, calibration=True, paired=True)
+        with self.assertRaisesRegex(RuntimeError, "throughput"):
+            b.check(off[0], aa[0])
+        result = b.paired_summary(off, aa, on)
+        self.assertEqual(result["aa_over_off"]["d0_overlap_tps"], [.96, 1, 1.02])
+        self.assertTrue(result["short_separated"])
+        self.assertEqual(result["regressions"], [])
+        on[0] = row(1, 98, 99)
+        on[1] = row(2, 98, 90)
+        result = b.paired_summary(off, aa, on)
+        self.assertFalse(result["short_separated"])
+        self.assertIn("d0_overlap_tps", result["regressions"])
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            b.paired_summary(off, aa[:2], on)
+        with self.assertRaisesRegex(RuntimeError, "severe"):
+            b.check(off[0], row(1, 89, 100), paired=True, calibration=True)
+        for key in ("request", "logprob", "output", "cached", "prompt", "n"):
+            bad = copy.deepcopy(aa[0])
+            bad["short"][3][key] = None
+            with self.assertRaisesRegex(RuntimeError, key):
+                b.check(off[0], bad, paired=True, calibration=True)
+        aa[0]["dec"][0]["frame_ms"]["p99"] = 105.01
+        b.check(off[0], aa[0], paired=True, calibration=True)
+        with self.assertRaisesRegex(RuntimeError, "p99"):
+            b.check(off[0], aa[0], paired=True)
+
+    def test_paired_cli_rejects_historical_rows(self):
+        with tempfile.NamedTemporaryFile(mode="w") as f:
+            w = b.overlap([dict(frames=[0, 1, 2, 3], tokens=[0, 1, 2, 3])], 1, 2)
+            f.write(json.dumps(dict(k=1, repeat=1, overlap=w)) + "\n")
+            f.flush()
+            args = ["bench", "--execute-isolated", "--mixed", "--experiment", "fresh", "--baseline", f.name]
+            with patch.object(b.sys, "argv", args), patch.object(b, "metrics") as metrics:
+                with self.assertRaisesRegex(RuntimeError, "wrong experiment"):
+                    b.main()
+                metrics.assert_not_called()
+
     def test_warmup_only_never_emits_a_case(self):
         stats = dict(requested=32, completion=32, logprobs=1)
         with (patch.object(b.sys, "argv", ["bench", "--execute-isolated", "--warmup-only"]),
@@ -224,6 +279,24 @@ class OverlapTest(unittest.TestCase):
                 mixed = b.run(1, 1, True)
                 self.assertEqual(len(mixed["short"]), 4)
                 b.check(mixed, mixed)
+
+            with tempfile.TemporaryDirectory() as tmp, patch.object(b.time, "sleep"):
+                args = ["bench", "--execute-isolated", "--mixed", "--experiment", "cpu"]
+                for arm in ("off", "aa", "on"):
+                    path = tmp + "/" + arm
+                    counts = [0] + [n for k in (1, 2, 6, 8) for _ in range(3) for n in (0, k+10)]
+                    with (open(path, "w") as out, patch.object(b.sys, "argv", args),
+                          patch.object(b.sys, "stdout", out), patch.object(b.sys, "stderr", io.StringIO()) as err,
+                          patch.object(b, "metrics", side_effect=counts)):
+                        b.main()
+                    with open(path) as src:
+                        self.assertEqual([json.loads(line)["arm"] for line in src], [arm]*12)
+                    if arm == "on":
+                        reports = [json.loads(line) for line in err.getvalue().splitlines()[1:]]
+                        self.assertEqual([r["k"] for r in reports], [1, 2, 6, 8])
+                        self.assertTrue(all(not r["short_separated"] and not r["regressions"] for r in reports))
+                    else:
+                        args.extend(["--baseline" if arm == "off" else "--control", path])
 
 
 if __name__ == "__main__":

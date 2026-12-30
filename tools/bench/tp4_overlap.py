@@ -14,6 +14,7 @@ import http.client
 import json
 import math
 import random
+import statistics
 import sys
 import threading
 import time
@@ -261,7 +262,7 @@ def validate(row):
         raise RuntimeError("invalid decoder overlap")
 
 
-def check(base, trial):
+def check(base, trial, *, calibration=False, paired=False):
     validate(base)
     validate(trial)
     if (base["k"], base["repeat"]) != (trial["k"], trial["repeat"]):
@@ -272,61 +273,151 @@ def check(base, trial):
         for key in ("request", "prompt", "cached", "n", "output", "logprob"):
             if x[key] != y[key]:
                 raise RuntimeError(key+" mismatch")
+    if paired:
+        for key in ("experiment", "warmup_digest"):
+            if trial[key] != base[key]:
+                raise RuntimeError(key+" mismatch")
+        for key, ratio in ratios(base, trial).items():
+            if key.endswith("tps") and ratio < .90:
+                raise RuntimeError(key+" severe throughput regression")
+            if key.endswith("_ms") and ratio > 1.20:
+                raise RuntimeError(key+" severe latency regression")
+    limit = 1.20 if calibration else 1.05
+    if paired:
+        for x, y in zip(base["dec"], trial["dec"], strict=True):
+            for key in ("frame_ms", "arrival_ms"):
+                if y[key]["p99"] > limit * x[key]["p99"]:
+                    raise RuntimeError("full decoder p99 regression")
     for key in ("overlap_frame_ms", "overlap_arrival_ms", "frame_ms", "arrival_ms"):
-        if trial[key]["p99"] > 1.05 * base[key]["p99"]:
+        if trial[key]["p99"] > limit * base[key]["p99"]:
             raise RuntimeError(key+" p99 regression")
     for x, y in zip(base["overlap"]["decoders"], trial["overlap"]["decoders"], strict=True):
         for key in ("frame_ms", "arrival_ms"):
-            if y[key]["p99"] > 1.05 * x[key]["p99"]:
+            if y[key]["p99"] > limit * x[key]["p99"]:
                 raise RuntimeError("decoder %d %s p99 regression" % (x["index"], key))
-        if y["tps"] < x["tps"]:
+        if not paired and y["tps"] < x["tps"]:
             raise RuntimeError("decoder %d overlap throughput regression" % x["index"])
     for key in ("combined_tps", "total_tps"):
-        if trial[key] < base[key]:
+        if not paired and trial[key] < base[key]:
             raise RuntimeError(key+" regression")
+
+
+def measures(row):
+    w = row["overlap"]
+    m = dict(total_tps=row["total_tps"], combined_tps=row["combined_tps"],
+             overlap_tps=w["combined_tps"], slowest_tps=w["slowest_tps"],
+             cold_ms=row["cold"]["ttft_ms"], warm_ms=row["warm"]["ttft_ms"],
+             short_ms=statistics.median(s["ttft_ms"] for s in row["short"]))
+    for i, (d, o) in enumerate(zip(row["dec"], w["decoders"], strict=True)):
+        m[f"d{i}_tps"] = d["tps"]
+        m[f"d{i}_overlap_tps"] = o["tps"]
+    return m
+
+
+def ratios(base, trial):
+    a, b = measures(base), measures(trial)
+    if a.keys() != b.keys() or not all(math.isfinite(x) and x > 0 for x in (*a.values(), *b.values())):
+        raise RuntimeError("invalid measurements")
+    return {key: b[key]/a[key] for key in a}
+
+
+def paired_summary(off, aa, on=None):
+    def spread(ref, trial):
+        pairs = [ratios(x, y) for x, y in zip(ref, trial, strict=True)]
+        return {key: sorted(p[key] for p in pairs) for key in pairs[0]}
+    for arm in (off, aa) if on is None else (off, aa, on):
+        if [(r["k"], r["repeat"]) for r in arm] != [(off[0]["k"], i) for i in (1, 2, 3)]:
+            raise RuntimeError("incomplete paired block")
+    noise = spread(off, aa)
+    result = dict(k=off[0]["k"], aa_over_off=noise)
+    if on is not None:
+        effects = [spread(ref, on) for ref in (off, aa)]
+        result.update(on_over_off=effects[0], on_over_aa=effects[1])
+        result["regressions"] = sorted({k for effect in effects for k, v in effect.items()
+                                       if (v[1] < 1 if k.endswith("tps") else v[1] > 1)})
+        noise_max = max(abs(x-1) for x in noise["short_ms"])
+        result["short_separated"] = all(max(e["short_ms"]) < 1-noise_max for e in effects)
+    return result
+
+
+def read_arm(path, experiment, arm):
+    refs = {}
+    with open(path) as src:
+        for line in src:
+            row = json.loads(line)
+            validate(row)
+            if experiment and (row.get("experiment"), row.get("arm")) != (experiment, arm):
+                raise RuntimeError("wrong experiment or arm")
+            key = row["k"], row["repeat"]
+            if key in refs:
+                raise RuntimeError("duplicate baseline")
+            refs[key] = row
+    if set(refs) != {(k, r) for k in (1, 2, 6, 8) for r in (1, 2, 3)}:
+        raise RuntimeError("incomplete baseline")
+    return refs
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--baseline")
+    p.add_argument("--experiment", help="unique fresh mixed run ID, shared by OFF, AA and ON")
+    p.add_argument("--control", help="completed AA JSONL for paired ON, alongside --baseline OFF")
     p.add_argument("--mixed", action="store_true", help="add four staggered warm short requests")
     p.add_argument("--execute-isolated", action="store_true", required=True)
     p.add_argument("--warmup-only", action="store_true", help="validate one synthetic stream without collecting cases")
     args = p.parse_args()
     if args.warmup_only and (args.baseline or args.mixed):
         p.error("--warmup-only cannot be combined with comparison options")
-    refs = {}
-    if args.baseline:
-        with open(args.baseline) as src:
-            for line in src:
-                row = json.loads(line)
-                validate(row)
-                if (row["k"], row["repeat"]) in refs:
-                    raise RuntimeError("duplicate baseline")
-                refs[row["k"], row["repeat"]] = row
-        if set(refs) != {(k, r) for k in (1, 2, 6, 8) for r in (1, 2, 3)}:
-            raise RuntimeError("incomplete baseline")
+    if args.experiment and not args.mixed:
+        p.error("paired experiments require --mixed")
+    if args.control and not (args.experiment and args.baseline):
+        p.error("--control requires --experiment and --baseline")
+    refs = read_arm(args.baseline, args.experiment, "off") if args.baseline else {}
+    controls = read_arm(args.control, args.experiment, "aa") if args.control else {}
+    for key in controls:
+        check(refs[key], controls[key], calibration=True, paired=True)
     metrics()
     try:
         warmup = stream([dict(role="user", content="[bench warmup] " + story(0))], 32, 42)
     except CoverageError as exc:
         print(json.dumps({"warmup_failed": exc.stats}), file=sys.stderr, flush=True)
         raise SystemExit(1) from None
-    print(json.dumps({"warmup": summary(warmup)}), file=sys.stderr, flush=True)
+    warm = summary(warmup)
+    print(json.dumps({"warmup": warm}), file=sys.stderr, flush=True)
     if args.warmup_only:
         return
+    if args.experiment:
+        warm_id = digest([warm[k] for k in ("request", "output", "logprob", "prompt", "cached", "n")])
+        if any(row["warmup_digest"] != warm_id for row in refs.values()):
+            raise RuntimeError("warmup mismatch")
     for c in (1, 2, 6, 8):
+        block = []
         for rep in (1, 2, 3):
             try:
                 trial = run(c, rep, args.mixed)
+                if args.experiment:
+                    trial.update(experiment=args.experiment, arm="on" if controls else "aa" if refs else "off",
+                                 warmup_digest=warm_id)
                 print(json.dumps(trial), flush=True)
                 validate(trial)
-                if refs:
+                if refs and args.experiment:
+                    check(refs[c, rep], trial, calibration=not controls, paired=True)
+                    if controls:
+                        check(controls[c, rep], trial, paired=True)
+                    block.append(trial)
+                elif refs:
                     check(refs[c, rep], trial)
             except Exception as exc:
                 print(json.dumps(dict(failed=True, k=c, repeat=rep, error=type(exc).__name__)),
                       file=sys.stderr, flush=True)
                 raise
+        if block:
+            off = [refs[c, i] for i in (1, 2, 3)]
+            control = [controls[c, i] for i in (1, 2, 3)] if controls else block
+            report = paired_summary(off, control, block if controls else None)
+            print(json.dumps(report), file=sys.stderr, flush=True)
+            if report.get("regressions"):
+                raise RuntimeError("paired median regression")
 
 
 if __name__ == "__main__":
