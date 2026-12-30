@@ -29,6 +29,8 @@ class OverlapTest(unittest.TestCase):
     def test_gate(self):
         req = dict(request="x", prompt=100, cached=0, n=32, output="d", logprob="l")
         base = dict(k=1, repeat=1, dec=[req], cold=req.copy(), warm=dict(req, cached=90), primes=[], short=[])
+        base.update(overlap=b.overlap([dict(frames=[0, 1, 2, 3], tokens=[0, 1, 2, 3])], 1, 2),
+                    combined_tps=100, total_tps=90)
         for name in ("overlap_frame_ms", "overlap_arrival_ms", "frame_ms", "arrival_ms"):
             base[name] = {"p99": 100}
         trial = copy.deepcopy(base)
@@ -36,6 +38,14 @@ class OverlapTest(unittest.TestCase):
         b.check(base, trial)
         trial["overlap_frame_ms"]["p99"] = 105.01
         with self.assertRaisesRegex(RuntimeError, "regression"):
+            b.check(base, trial)
+        trial = copy.deepcopy(base)
+        trial["overlap"]["decoders"][0]["frame_ms"]["p99"] *= 1.06
+        with self.assertRaisesRegex(RuntimeError, "decoder 0"):
+            b.check(base, trial)
+        trial = copy.deepcopy(base)
+        trial["overlap"]["decoders"][0]["tps"] -= .1
+        with self.assertRaisesRegex(RuntimeError, "throughput"):
             b.check(base, trial)
         for name in req:
             trial = copy.deepcopy(base)
@@ -46,6 +56,24 @@ class OverlapTest(unittest.TestCase):
     def test_no_overlap(self):
         with self.assertRaises(RuntimeError):
             b.gaps([dict(frames=[1, 2])], "frames", 1.5, 3)
+
+    def test_c8_collapse_and_delayed_close(self):
+        def row(times):
+            return dict(frames=times, tokens=times, end=10)
+        full = row([0, 2, 3, 6])
+        early = row([0, 2, 3])
+        window = b.overlap([full]*2+[early]*6, 1, 5)
+        self.assertEqual(window["early_count"], 6)
+        self.assertEqual(window["decoders"][-1]["end_ms"], 2000)
+        with self.assertRaisesRegex(RuntimeError, "invalid decoder"):
+            b.validate(dict(k=8, overlap=window))
+        for times in ([0, .5], [2, 3, 6], [0, 6], [0, 3, 6]):
+            self.assertFalse(b.overlap([row(times)], 1, 5)["valid"])
+        ok = b.overlap([full, row([0, 2, 3, 4, 6])], 1, 5)
+        self.assertTrue(ok["valid"])
+        self.assertEqual(ok["slowest_index"], 0)
+        self.assertEqual(ok["slowest_tps"], .5)
+        self.assertEqual(ok["combined_tps"], 1.25)
 
     def test_matrix(self):
         def fake(messages, count, seed, ready=None):

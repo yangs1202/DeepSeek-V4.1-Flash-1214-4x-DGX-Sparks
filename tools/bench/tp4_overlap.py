@@ -4,7 +4,8 @@ Use fresh RAM-only sessions per arm and identical builds. Redirect stdout to
 an exclusive JSONL file. Stderr carries warmup and fatal errors. A partial
 file is not a baseline. Never run this client against the serving front.
 The #27 filler is unchanged. Both arms request seeds, full token logprobs
-and fixed lengths, so compare these arms only with one another.
+and fixed lengths, so compare these arms only with one another. Times are
+client SSE observations, not engine ITL. Tokens in one event share a timestamp.
 """
 import argparse
 import concurrent.futures
@@ -118,6 +119,36 @@ def summary(r):
                 arrival_ms=gaps([r], "tokens"), frame_ms=gaps([r], "frames"))
 
 
+def overlap(dec, a, b):
+    """Offsets from cold submit. A delayed HTTP close does not count as decoding."""
+    if b <= a:
+        raise RuntimeError("invalid cold window")
+    rows = []
+    for i, r in enumerate(dec):
+        first, last = r["frames"][0], r["frames"][-1]
+        start, end = max(first, a), min(last, b)
+        frames = [t for t in r["frames"] if a <= t <= b]
+        tokens = [t for t in r["tokens"] if a <= t <= b]
+        def stats(key, samples):
+            return gaps([r], key, a, b) if len(samples) >= 2 else dict(n=0, p99=None, maximum=None)
+        rows.append(dict(index=i, start_ms=1000*(start-a) if end > start else None,
+                         end_ms=1000*(end-a) if end > start else None,
+                         first_ms=1000*(first-a), last_ms=1000*(last-a),
+                         early=last < b, late=first > a, frames=len(frames), tokens=len(tokens),
+                         tps=len(tokens)/(end-start) if end > start else None,
+                         frame_ms=stats("frames", frames), arrival_ms=stats("tokens", tokens)))
+    valid = all(not r["early"] and not r["late"] and min(r["frames"], r["tokens"]) >= 2 for r in rows)
+    result = dict(valid=valid, duration_ms=1000*(b-a), decoders=rows,
+                  early_count=sum(r["early"] for r in rows), late_count=sum(r["late"] for r in rows),
+                  combined_tps=sum(r["tokens"] for r in rows)/(b-a))
+    if valid:
+        slowest = min(rows, key=lambda r: r["tps"])
+        result.update(slowest_index=slowest["index"], slowest_tps=slowest["tps"],
+                      worst_p99_ms=max(r["frame_ms"]["p99"] for r in rows),
+                      worst_max_ms=max(r["frame_ms"]["maximum"] for r in rows))
+    return result
+
+
 def run(k, repeat, mixed=False):
     before = metrics()
     key = ("nest" if mixed else "engram-yield") + "/C%d/r%d" % (k, repeat)
@@ -153,26 +184,35 @@ def run(k, repeat, mixed=False):
         cold = big.result()
         short = [j.result() for j in small]
         dec = [j.result() for j in jobs]
+    a, b = cold["start"], cold["frames"][0]
+    window = overlap(dec, a, b)
+    if not window["valid"]:
+        return dict(k=k, repeat=repeat, overlap=window, invalid="decoder coverage")
     follow = [dict(role="user", content=long), dict(role="assistant", content=cold["text"]),
               dict(role="user", content="More records:\n\n%s\n\nNow list the three rarest words." % filler(key+"/follow", 8000))]
     warm = stream(follow, 32, seed+9)
     if metrics()-before != k+2+2*len(offsets) or cold["cached"] or not warm["cached"]:
         raise RuntimeError("request count or cache state mismatch")
-    a, b = cold["start"], cold["frames"][0]
     for r, offset in zip(short, offsets):
         if not r["cached"] or r["start"] >= b or abs(r["start"]-a-offset) > .1:
             raise RuntimeError("short outside expected overlap or cache miss")
-    if any(r["end"] <= a or not (r["frames"][0] <= a) for r in dec):
-        raise RuntimeError("missing decoder")
     wall = max(r["end"] for r in dec+[cold]+short)-min(r["start"] for r in dec)
-    return dict(k=k, repeat=repeat, cold=summary(cold), warm=summary(warm), dec=list(map(summary, dec)),
+    return dict(k=k, repeat=repeat, overlap=window, cold=summary(cold), warm=summary(warm), dec=list(map(summary, dec)),
                 primes=primes, short=list(map(summary, short)), combined_tps=k*1024/wall,
                 total_tps=(k*1024+64+32*len(short))/(warm["end"]-min(r["start"] for r in dec)),
                 overlap_frame_ms=gaps(dec, "frames", a, b), overlap_arrival_ms=gaps(dec, "tokens", a, b),
                 frame_ms=gaps(dec, "frames"), arrival_ms=gaps(dec, "tokens"))
 
 
+def validate(row):
+    w = row["overlap"]
+    if not w["valid"] or w["early_count"] or w["late_count"] or len(w["decoders"]) != row["k"]:
+        raise RuntimeError("invalid decoder overlap")
+
+
 def check(base, trial):
+    validate(base)
+    validate(trial)
     if (base["k"], base["repeat"]) != (trial["k"], trial["repeat"]):
         raise RuntimeError("scenario mismatch")
     def requests(row):
@@ -184,6 +224,15 @@ def check(base, trial):
     for key in ("overlap_frame_ms", "overlap_arrival_ms", "frame_ms", "arrival_ms"):
         if trial[key]["p99"] > 1.05 * base[key]["p99"]:
             raise RuntimeError(key+" p99 regression")
+    for x, y in zip(base["overlap"]["decoders"], trial["overlap"]["decoders"], strict=True):
+        for key in ("frame_ms", "arrival_ms"):
+            if y[key]["p99"] > 1.05 * x[key]["p99"]:
+                raise RuntimeError("decoder %d %s p99 regression" % (x["index"], key))
+        if y["tps"] < x["tps"]:
+            raise RuntimeError("decoder %d overlap throughput regression" % x["index"])
+    for key in ("combined_tps", "total_tps"):
+        if trial[key] < base[key]:
+            raise RuntimeError(key+" regression")
 
 
 if __name__ == "__main__":
@@ -197,6 +246,9 @@ if __name__ == "__main__":
         with open(args.baseline) as src:
             for line in src:
                 row = json.loads(line)
+                validate(row)
+                if (row["k"], row["repeat"]) in refs:
+                    raise RuntimeError("duplicate baseline")
                 refs[row["k"], row["repeat"]] = row
         if set(refs) != {(k, r) for k in (1, 2, 6, 8) for r in (1, 2, 3)}:
             raise RuntimeError("incomplete baseline")
@@ -208,6 +260,7 @@ if __name__ == "__main__":
             try:
                 trial = run(c, rep, args.mixed)
                 print(json.dumps(trial), flush=True)
+                validate(trial)
                 if refs:
                     check(refs[c, rep], trial)
             except Exception as exc:
