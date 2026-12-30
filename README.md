@@ -103,6 +103,7 @@ ENGINE_EXTRA_ARGS+=" --setenv DSGB10_FORK_FALLBACK=1"
 
 | 커밋 | 파일 | 내용 |
 |---|---|---|
+| 격리 실험 | `tools/bench/tp4_overlap.py` | 전용 loopback 서버에서 C1·C2·C6·C8 디코드와 장문 입력을 겹쳐 조건별 3회 실행한다. OFF와 ON을 각각 빈 캐시에서 시작한다. ON에는 `--baseline`으로 OFF 결과를 전달한다. 동일 SSE 이벤트의 토큰은 같은 수신 시각으로 기록하며 GPU 내부 생성 간격은 측정하지 않는다. |
 | CPU 실험 | `engine/server/tests/weave_wall_test.cpp` | 레이어 병합 시간 예산과 중첩 프리필의 대기 반례를 합성 입력으로 검사한다. 서버에 연결되지 않으며 실행 명령은 파일 상단에 있다. |
 | `5f38885` | `engine/server/serve.cpp` | 생성 중인 부모와 8,192토큰 이상을 공유한 텍스트 분기에서 처음 재사용량이 0이면 부모 KV를 저장한 직후 복원 지점을 다시 선택한다. |
 | 실험 (기본 꺼짐) | `engine/server/serve.cpp` | `DSGB10_FORK_FALLBACK=1`이면 부모 세션이 누락된 텍스트 요청에 한해 사용 중이지 않은 메모리 세션에서 8,192토큰 이상 재사용할 수 있는 지점을 찾는다. |

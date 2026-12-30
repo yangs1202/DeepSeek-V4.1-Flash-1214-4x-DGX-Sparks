@@ -1,0 +1,72 @@
+import copy
+import json
+import unittest
+from unittest.mock import patch
+
+import tp4_overlap as b
+
+
+class OverlapTest(unittest.TestCase):
+    def test_grouped_arrival(self):
+        def chunk(text, n):
+            ch = dict(delta=dict(content=text), logprobs=dict(content=[dict(bytes=[65], logprob=-1)] * n))
+            return ("data: " + json.dumps(dict(choices=[ch]))).encode()
+        events = [chunk("AA", 2), chunk("A", 1),
+                  b'data: {"usage":{"completion_tokens":3,"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":0}}}',
+                  b'data: [DONE]']
+        with patch.object(b.http.client, "HTTPConnection") as client:
+            resp = client.return_value.getresponse.return_value
+            resp.status = 200
+            resp.__iter__.return_value = events
+            row = b.stream([], 3, 42)
+            self.assertEqual(row["tokens"][0], row["tokens"][1])
+            self.assertEqual(b.gaps([row], "tokens")["n"], 2)
+            self.assertEqual(b.gaps([row], "frames")["n"], 1)
+            self.assertNotIn("text", b.summary(row))
+            with self.assertRaises(RuntimeError):
+                b.stream([], 4, 42)
+
+    def test_gate(self):
+        req = dict(request="x", prompt=100, cached=0, n=32, output="d", logprob="l")
+        base = dict(k=1, repeat=1, dec=[req], cold=req.copy(), warm=dict(req, cached=90))
+        for name in ("overlap_frame_ms", "overlap_arrival_ms", "frame_ms", "arrival_ms"):
+            base[name] = {"p99": 100}
+        trial = copy.deepcopy(base)
+        trial["overlap_frame_ms"]["p99"] = 105
+        b.check(base, trial)
+        trial["overlap_frame_ms"]["p99"] = 105.01
+        with self.assertRaisesRegex(RuntimeError, "regression"):
+            b.check(base, trial)
+        for name in req:
+            trial = copy.deepcopy(base)
+            trial["warm"][name] = None
+            with self.assertRaisesRegex(RuntimeError, name):
+                b.check(base, trial)
+
+    def test_no_overlap(self):
+        with self.assertRaises(RuntimeError):
+            b.gaps([dict(frames=[1, 2])], "frames", 1.5, 3)
+
+    def test_matrix(self):
+        def fake(messages, count, seed, ready=None):
+            if ready:
+                ready.set()
+            times = [0, 2, 3, 5] if ready else [4, 5, 6]
+            return dict(start=0 if ready else 1, end=7, tokens=times, frames=times, n=count,
+                        prompt=10, cached=8 if len(messages) > 1 else 0, text="test",
+                        request=b.digest([messages, seed]), output="d", logprob="lp")
+
+        with patch.object(b, "stream", fake), patch.object(b, "filler", return_value="synthetic"):
+            for k in (1, 2, 6, 8):
+                with patch.object(b, "metrics", side_effect=[0, k+2, 0, k+2]):
+                    off, on = b.run(k, 1), b.run(k, 1)
+                b.check(off, on)
+                self.assertEqual(off["overlap_frame_ms"]["n"], k)
+                self.assertNotIn("synthetic", json.dumps(off))
+            with patch.object(b, "metrics", side_effect=[0, 4]):
+                with self.assertRaisesRegex(RuntimeError, "request count"):
+                    b.run(1, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
