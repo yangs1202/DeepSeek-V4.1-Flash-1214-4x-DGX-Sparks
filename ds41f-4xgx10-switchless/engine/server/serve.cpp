@@ -1978,7 +1978,11 @@ class Server {
     return tp8_pf_pair127_on() && model::pf_pack4();
   }
 
-  static int pair_max_seg() { return tp8_pf_pair127_on() ? 127 : 63; }
+  // A segment's rows at most. Beside decodes TP4 keeps 63: pair_slice_upper_us prices more than 126 rows with
+  // TP8's measurements, which do not bound this ring's slices.
+  static int pair_max_seg(bool has_decoders) {
+    return tp8_pf_pair127_on() && (model::kRanks == 8 || !has_decoders) ? 127 : 63;
+  }
 
   static int pf_coalesce_us() {
     static const int v = [] {
@@ -2005,14 +2009,14 @@ class Server {
     if (!next) return false;
     if (Io::cancelled(*next) || flying_.count(next->h.session_id)) return false;
     const int n = (int)next->prompt.size();
-    if (n < 9 || n > pair_max_seg() || n <= o_.small_rows || !next->spans.empty()) return false;
+    if (n < 9 || n > pair_max_seg(!rot_.empty()) || n <= o_.small_rows || !next->spans.empty()) return false;
     if ((n >= 64) != (first_n >= 64)) return false;
     if (o_.snap_every > 0 && n >= o_.snap_every) return false;
     return can_start(*next);
   }
 
   bool pair_eligible(const Read& r) const {
-    const int lim = pair_max_seg();
+    const int lim = pair_max_seg(!rot_.empty());
     if (r.q != 0 || r.pos != 0 || r.n < 9 || r.n > lim || r.n <= o_.small_rows) return false;
     if (r.n > active_chunk_rows(!rot_.empty())) return false;
     if (r.ced || r.resume || r.owns_images || r.replay_pending || !r.f.rq.spans.empty()) return false;
@@ -2025,7 +2029,7 @@ class Server {
     const bool waited = (no % weave::kWaitedEvery) == 0;
     const bool toa1 = it1->n >= 64;
     const int cap = std::max(o_.prefill_rows, kReplay);
-    const int max_m = std::min(2 * pair_max_seg(), cap);
+    const int max_m = std::min(2 * pair_max_seg(!rot_.empty()), cap);
     auto pair_ok = [&](const Read& r) {
       if (!pair_eligible(r) || (r.n >= 64) != toa1) return false;
       if (r.slot == it1->slot || r.f.rq.h.session_id == it1->f.rq.h.session_id) return false;
@@ -2059,7 +2063,7 @@ class Server {
     int tot = it1->n;
     const bool toa1 = it1->n >= 64;
     const int cap = std::max(o_.prefill_rows, kReplay);
-    const int max_m = std::min(model::Model::kMaxPackSegs * pair_max_seg(), std::min(512, cap));
+    const int max_m = std::min(model::Model::kMaxPackSegs * pair_max_seg(!rot_.empty()), std::min(512, cap));
     auto already = [&](std::list<Read>::iterator cand) {
       for (int i = 0; i < nseg; ++i)
         if (out[i] == cand) return true;
