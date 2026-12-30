@@ -1,4 +1,5 @@
 import copy
+import io
 import json
 import unittest
 from unittest.mock import patch
@@ -7,11 +8,83 @@ import tp4_overlap as b
 
 
 class OverlapTest(unittest.TestCase):
+    def test_warmup_only_never_emits_a_case(self):
+        stats = dict(requested=32, completion=32, logprobs=1)
+        with (patch.object(b.sys, "argv", ["bench", "--execute-isolated", "--warmup-only"]),
+              patch.object(b.sys, "stdout", io.StringIO()) as stdout,
+              patch.object(b.sys, "stderr", io.StringIO()) as stderr,
+              patch.object(b, "metrics"), patch.object(b, "run") as run,
+              patch.object(b, "stream", side_effect=[b.CoverageError(stats), {}]) as stream,
+              patch.object(b, "summary", return_value={"n": 32})):
+            with self.assertRaises(SystemExit) as exc:
+                b.main()
+            self.assertEqual(exc.exception.code, 1)
+            self.assertEqual(json.loads(stderr.getvalue()), {"warmup_failed": stats})
+            b.main()
+            self.assertEqual(stream.call_count, 2)
+            self.assertEqual(stream.call_args.args[1:], (32, 42))
+            self.assertEqual(stdout.getvalue(), "")
+            run.assert_not_called()
+
+    def test_exact_warmup_coverage(self):
+        # Synthetic SSE shapes. The failed run retained counts, not the wire events.
+        def replay(groups, completion=32, finish="length", done=True, value=-1.0):
+            def data(obj):
+                return ("data: " + json.dumps(obj)).encode()
+            events = [b": keep-alive"]
+            for field, n in groups:
+                lp = None if not n else {"content": [{"bytes": [65], "logprob": value}] * n}
+                if n < 0:
+                    lp = {"tokens": ["private"]}
+                events.append(data(dict(choices=[dict(delta={field: "A"*max(n, 1)}, logprobs=lp)])))
+            events.append(data(dict(choices=[dict(delta={}, finish_reason=finish)])))
+            events.append(data(dict(choices=[], usage=dict(completion_tokens=completion, prompt_tokens=15,
+                                                           prompt_tokens_details=dict(cached_tokens=0)))))
+            if done:
+                events.append(b"data: [DONE]")
+            with patch.object(b.http.client, "HTTPConnection") as client:
+                resp = client.return_value.getresponse.return_value
+                resp.status = 200
+                resp.__iter__.return_value = events
+                return b.stream([], 32, 42)
+
+        one = [("content", 1)]
+        with self.assertRaises(b.CoverageError) as exc:
+            replay(one)
+        self.assertEqual(exc.exception.stats, dict(requested=32, completion=32, events=3, frames=1,
+                         content_frames=1, reasoning_frames=0, reasoning_tokens=None, logprob_frames=1,
+                         logprobs=1, nonzero=1, malformed=0, finish="length", done=True))
+        with self.assertRaises(b.CoverageError) as exc:
+            replay([("reasoning_content", 0)]*31 + one)
+        self.assertEqual(exc.exception.stats["reasoning_frames"], 31)
+        self.assertEqual(exc.exception.stats["frames"], 32)
+        self.assertEqual(exc.exception.stats["logprobs"], 1)
+        with self.assertRaises(b.CoverageError) as exc:
+            replay([("content", 32)])
+        self.assertEqual(exc.exception.stats["logprobs"], 32)
+        self.assertEqual(exc.exception.stats["frames"], 1)  # no measurable frame gap
+        grouped = replay([("content", 16)]*2)
+        full = replay(one*32)
+        self.assertEqual(grouped["coverage"]["logprob_frames"], 2)
+        self.assertEqual(grouped["coverage"]["logprobs"], 32)
+        self.assertEqual(grouped["logprob"], b.digest([([65], -1.0)]*32))
+        self.assertEqual(grouped["logprob"], full["logprob"])
+        self.assertEqual(grouped["output"], full["output"])
+        for opts in (dict(completion=31), dict(done=False), dict(finish="stop"),
+                     dict(value=0), dict(value=float("nan"))):
+            with self.subTest(opts=opts), self.assertRaises(b.CoverageError):
+                replay(one*32, **opts)
+        with self.assertRaises(b.CoverageError) as exc:
+            replay(one*32 + [("content", -1)])
+        self.assertEqual(exc.exception.stats["malformed"], 1)
+        self.assertNotIn("private", str(exc.exception))
+
     def test_grouped_arrival(self):
         def chunk(text, n):
             ch = dict(delta=dict(content=text), logprobs=dict(content=[dict(bytes=[65], logprob=-1)] * n))
             return ("data: " + json.dumps(dict(choices=[ch]))).encode()
         events = [chunk("AA", 2), chunk("A", 1),
+                  b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
                   b'data: {"usage":{"completion_tokens":3,"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":0}}}',
                   b'data: [DONE]']
         with patch.object(b.http.client, "HTTPConnection") as client:
@@ -83,7 +156,7 @@ class OverlapTest(unittest.TestCase):
             start = 0 if ready else 1
             if seed % 1000 >= 200:
                 start += (0.7, 1.9, 3.1, 4.3)[seed % 10]
-            return dict(start=start, end=9, tokens=times, frames=times, n=count,
+            return dict(start=start, end=9, tokens=times, frames=times, n=count, coverage={},
                         prompt=10, cached=8 if len(messages) > 1 else 0, text="test",
                         request=b.digest([messages, seed]), output="d", logprob="lp")
 

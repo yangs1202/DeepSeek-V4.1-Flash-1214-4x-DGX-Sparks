@@ -57,6 +57,12 @@ def metrics():
         c.close()
 
 
+class CoverageError(RuntimeError):
+    def __init__(self, stats):
+        self.stats = stats
+        super().__init__("invalid SSE coverage " + json.dumps(stats, sort_keys=True))
+
+
 def stream(messages, count, seed, ready=None):
     body = dict(model="DeepSeek-V4.1-Flash-1214", messages=messages, temperature=0, seed=seed,
                 max_tokens=count, ignore_eos=True, logprobs=True, stream=True,
@@ -65,6 +71,8 @@ def stream(messages, count, seed, ready=None):
     text, lp, frames, tokens = [], [], [], []
     usage = None
     done = False
+    stats = dict(requested=count, events=0, content_frames=0, reasoning_frames=0,
+                 logprob_frames=0, malformed=0, finish=None)
     t0 = time.monotonic()
     try:
         c.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
@@ -80,27 +88,56 @@ def stream(messages, count, seed, ready=None):
                 break
             now = time.monotonic()
             ev = json.loads(data)
+            stats["events"] += 1
             if "error" in ev:
                 raise RuntimeError("stream error")
-            usage = ev.get("usage") or usage
-            for ch in ev.get("choices", []):
+            if ev.get("usage") is not None:
+                if usage is not None:
+                    stats["malformed"] += 1
+                usage = ev["usage"]
+            choices = ev.get("choices", [])
+            if len(choices) > 1 or (choices and stats["finish"] is not None):
+                stats["malformed"] += 1
+            for ch in choices:
+                if ch.get("finish_reason") is not None:
+                    reason = ch["finish_reason"]
+                    stats["finish"] = reason if reason in ("length", "stop", "tool_calls") else "other"
                 d = ch.get("delta") or {}
+                stats["content_frames"] += bool(d.get("content"))
+                stats["reasoning_frames"] += bool(d.get("reasoning_content"))
                 value = (d.get("content") or "") + (d.get("reasoning_content") or "")
                 if value:
                     frames.append(now)
                     text.append(value)
                     if ready:
                         ready.set()
-                for entry in (ch.get("logprobs") or {}).get("content") or []:
+                schema = ch.get("logprobs")
+                if schema is None:
+                    continue
+                if not isinstance(schema, dict) or not isinstance(schema.get("content"), list):
+                    stats["malformed"] += 1
+                    continue
+                entries = schema["content"]
+                stats["logprob_frames"] += bool(entries)
+                for entry in entries:
+                    if (not isinstance(entry, dict) or not isinstance(entry.get("bytes"), list) or not entry["bytes"]
+                            or not all(type(v) is int and 0 <= v <= 255 for v in entry["bytes"])
+                            or type(entry.get("logprob")) not in (int, float)
+                            or not math.isfinite(entry["logprob"])):
+                        stats["malformed"] += 1
+                        continue
                     lp.append((entry["bytes"], entry["logprob"]))
                     tokens.append(now)
     finally:
         c.close()
-    if not done or not usage or len(lp) != count or usage["completion_tokens"] != count or not frames:
-        raise RuntimeError("incomplete output or logprob coverage: %d/%d" % (len(lp), count))
-    if not all(math.isfinite(v) for _, v in lp) or not any(v != 0 for _, v in lp):
-        raise RuntimeError("absent or invalid logprobs")
-    return dict(start=t0, end=time.monotonic(), frames=frames, tokens=tokens, request=digest(body),
+    usage = usage or {}
+    stats.update(done=done, completion=usage.get("completion_tokens"), frames=len(frames),
+                 reasoning_tokens=(usage.get("completion_tokens_details") or {}).get("reasoning_tokens"),
+                 logprobs=len(lp), nonzero=sum(v != 0 for _, v in lp))
+    if (not done or stats["finish"] != "length" or stats["malformed"] or not stats["nonzero"]
+            or len(lp) != count or stats["completion"] != count or len(frames) < 2):
+        raise CoverageError(stats)
+    return dict(start=t0, end=time.monotonic(), frames=frames, tokens=tokens, request=digest(body), coverage=stats,
                 output=digest("".join(text)), logprob=digest(lp), n=count, text="".join(text),
                 prompt=usage["prompt_tokens"], cached=usage["prompt_tokens_details"]["cached_tokens"])
 
@@ -115,7 +152,7 @@ def gaps(rows, key, left=-math.inf, right=math.inf):
 def summary(r):
     first = r["frames"][0]
     return dict(**{k: r[k] for k in ("request", "output", "logprob", "n", "prompt", "cached")},
-                ttft_ms=1000 * (first-r["start"]), tps=(r["n"]-1)/(r["end"]-first),
+                coverage=r["coverage"], ttft_ms=1000 * (first-r["start"]), tps=(r["n"]-1)/(r["end"]-first),
                 arrival_ms=gaps([r], "tokens"), frame_ms=gaps([r], "frames"))
 
 
@@ -235,12 +272,15 @@ def check(base, trial):
             raise RuntimeError(key+" regression")
 
 
-if __name__ == "__main__":
+def main():
     p = argparse.ArgumentParser()
     p.add_argument("--baseline")
     p.add_argument("--mixed", action="store_true", help="add four staggered warm short requests")
     p.add_argument("--execute-isolated", action="store_true", required=True)
+    p.add_argument("--warmup-only", action="store_true", help="validate one synthetic stream without collecting cases")
     args = p.parse_args()
+    if args.warmup_only and (args.baseline or args.mixed):
+        p.error("--warmup-only cannot be combined with comparison options")
     refs = {}
     if args.baseline:
         with open(args.baseline) as src:
@@ -253,8 +293,14 @@ if __name__ == "__main__":
         if set(refs) != {(k, r) for k in (1, 2, 6, 8) for r in (1, 2, 3)}:
             raise RuntimeError("incomplete baseline")
     metrics()
-    warmup = stream([dict(role="user", content="Synthetic warmup. Count upwards from 1.")], 32, 42)
+    try:
+        warmup = stream([dict(role="user", content="Synthetic warmup. Count upwards from 1.")], 32, 42)
+    except CoverageError as exc:
+        print(json.dumps({"warmup_failed": exc.stats}), file=sys.stderr, flush=True)
+        raise SystemExit(1) from None
     print(json.dumps({"warmup": summary(warmup)}), file=sys.stderr, flush=True)
+    if args.warmup_only:
+        return
     for c in (1, 2, 6, 8):
         for rep in (1, 2, 3):
             try:
@@ -267,3 +313,7 @@ if __name__ == "__main__":
                 print(json.dumps(dict(failed=True, k=c, repeat=rep, error=type(exc).__name__)),
                       file=sys.stderr, flush=True)
                 raise
+
+
+if __name__ == "__main__":
+    main()
