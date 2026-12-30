@@ -482,10 +482,22 @@ inline uint32_t v18_config_flags() {
   return f;
 }
 
+// v1.10's cudaMemcpyBatchAsync for the sessions' state (state.cu); 0: one cudaMemcpyAsync per range, as before it.
+inline bool state_batch_copy() {
+  static const bool on = [] {
+    const char* v = std::getenv("DSGB10_STATE_BATCH_COPY");
+    const bool off = v && v[0] == '0' && v[1] == '\0';
+    if (off) std::fprintf(stderr, "state: DSGB10_STATE_BATCH_COPY=0: one copy per range\n");
+    return !off;
+  }();
+  return on;
+}
+
 // Packed into RankConfig::fork_flags (this fork's own switches; must agree across ranks like v18_flags, whose
 // 32 bits upstream uses up). Bit 0: DSGB10_EXACT64_MT2. Bits 1..5: DSGB10_PF_NEST rows / 128.
+// Bit 6: DSGB10_STATE_BATCH_COPY=0.
 inline uint32_t fork_config_flags(int nest_rows) {
-  return uint32_t(exact64_mt2_enabled()) | (uint32_t(nest_rows / 128) << 1);
+  return uint32_t(exact64_mt2_enabled()) | (uint32_t(nest_rows / 128) << 1) | (uint32_t(!state_batch_copy()) << 6);
 }
 
 }  // namespace model

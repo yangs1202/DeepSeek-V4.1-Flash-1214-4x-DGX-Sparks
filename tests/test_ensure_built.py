@@ -195,6 +195,26 @@ class TestEnsureBuilt(unittest.TestCase):
         self.assertFalse(cache_exists)
         self.assertIn("dsgb10_rank", self.targets(calls))
 
+    def test_state_batch_copy_reaches_every_ranks_arguments(self):
+        """service.sh starts all four ranks with DSGB10_ENGINE_ARGS, so the switch must be in it once, last wins."""
+        run = ('source "$COMMON"; ROOT_DIR=$TREE; set +e; load_config; [[ -z ${1:-} ]] || :; '
+               'check() { printf "%s\\n" "$DSGB10_ENGINE_ARGS"; }; '
+               'resolve_fleet_file() { echo f; }; detect_listen_addrs() { echo 127.0.0.1; }; build_service_env; check')
+        for from_env, from_local, want in ((None, None, []), ("0", None, ["0"]), (None, "0", ["0"]), ("0", "1", ["0"])):
+            with tempfile.TemporaryDirectory() as tmp:
+                tree = Path(tmp)
+                (tree / "scripts").mkdir()
+                (tree / "scripts/config.sh").write_text((SCRIPTS / "config.sh").read_text())
+                if from_local is not None:
+                    (tree / "scripts/local.sh").write_text(f"DSGB10_STATE_BATCH_COPY={from_local}\n")
+                env = {k: v for k, v in os.environ.items() if not k.startswith("DSGB10_")}
+                env.update(COMMON=str(SCRIPTS / "common.sh"), TREE=tmp, TP_RANKS="4")
+                if from_env is not None:
+                    env["DSGB10_STATE_BATCH_COPY"] = from_env
+                proc = subprocess.run(["bash", "-c", run], env=env, capture_output=True, text=True)
+                self.assertIn("--max-ctx", proc.stdout, proc.stderr)
+                self.assertEqual(re.findall(r"--setenv DSGB10_STATE_BATCH_COPY=(\S+)", proc.stdout), want, proc.stderr)
+
     def test_start_sh_dry_run_accepts_install_cuda_135_flag_in_either_order(self):
         for args in (["--install-cuda-13-5"], ["restart", "--install-cuda-13-5"], ["--install-cuda-13-5", "restart"]):
             env = dict(os.environ, DRY_RUN="1", CUDA_135_NVCC="/nonexistent/cuda-13.5/bin/nvcc",

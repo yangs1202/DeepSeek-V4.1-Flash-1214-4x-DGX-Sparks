@@ -20,6 +20,7 @@
 #include "common/keepfile.h"
 #include "model/spec.h"
 #include "model/spill.h"
+#include "model/v18_flags.h"
 
 namespace model {
 
@@ -684,8 +685,7 @@ struct D2DBatch {
     if (!n) return;
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
     static const bool use_batch = []() {
-      const char* v = std::getenv("DSGB10_STATE_BATCH_COPY");  // 0: one cudaMemcpyAsync per range, as before v1.10
-      if (v && std::strcmp(v, "0") == 0) return false;
+      if (!model::state_batch_copy()) return false;
       int drv = 0;
       return cudaDriverGetVersion(&drv) == cudaSuccess && drv >= 13000;
     }();
