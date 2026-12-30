@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <iterator>
@@ -683,6 +684,8 @@ struct D2DBatch {
     if (!n) return;
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
     static const bool use_batch = []() {
+      const char* v = std::getenv("DSGB10_STATE_BATCH_COPY");  // 0: one cudaMemcpyAsync per range, as before v1.10
+      if (v && std::strcmp(v, "0") == 0) return false;
       int drv = 0;
       return cudaDriverGetVersion(&drv) == cudaSuccess && drv >= 13000;
     }();
