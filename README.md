@@ -15,7 +15,7 @@
 
 이 저장소는 [MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks)를 fork한 것이다. upstream 릴리스를 그대로 받아오고, 그 위에 우리 운영 환경(4x DGX Spark, switchless ring)에서 필요했던 수정만 얹는다. 아래 본문은 upstream README 그대로다.
 
-- **기준 버전:** upstream v1.8 (`bf49b60`)에 `2e698ac`까지의 TP4 엔진·프런트엔드 및 기동 변경을 반영했다. TP3와 DERISKED 가중치 버전 변경은 제외했다.
+- **기준 버전:** upstream v1.10 (`277beed`). TP3와 DERISKED 가중치 버전 변경은 제외했다. v1.10은 통합만 했고 GPU 검증과 배포는 하지 않았다. 배포된 엔진은 `5f38885`다. [통합 기록](ds41f-4xgx10-switchless/docs/v1.10-integration.md)
 - **`main` 브랜치:** upstream 릴리스 + 아래 수정. upstream 새 릴리스를 받을 때마다 그 위에 다시 얹으므로 `main`의 이력은 바뀔 수 있다.
 - **upstream과의 관계:** 받아오기만 한다. 이 fork의 수정은 upstream에 PR로 올리지 않는다.
 
@@ -103,6 +103,9 @@ ENGINE_EXTRA_ARGS+=" --setenv DSGB10_FORK_FALLBACK=1"
 
 | 커밋 | 파일 | 내용 |
 |---|---|---|
+| `merge: integrate upstream v1.10` | `engine/common/frontend_protocol.h`, `frontend/src/protocol.rs`, `engine/model/model.h`, `v18_flags.h`, `engine/comm/ring.h` | upstream의 BURST 힌트를 bit 7..8로 옮기고, fork의 rank 설정을 `fork_flags`로 분리했다. fork 전용 protocol 값으로 다른 빌드의 rank나 프런트엔드가 섞이는 것을 막는다. |
+| `build: keep the CUDA 13.5 toolkit opt-in` | `scripts/common.sh`, `engine/CMakeLists.txt` | CUDA 13.5가 설치돼 있어도 `INSTALL_CUDA_135=1`일 때만 사용한다. |
+| `feat(engine): add DSGB10_STATE_BATCH_COPY=0` | `engine/model/state.cu` | v1.10의 묶음 상태 복사를 끄는 스위치. 기본값은 켜짐이다. |
 | `5f38885` | `engine/server/serve.cpp` | 생성 중인 부모와 8,192토큰 이상을 공유한 텍스트 분기에서 처음 재사용량이 0이면 부모 KV를 저장한 직후 복원 지점을 다시 선택한다. |
 | 실험 (기본 꺼짐) | `engine/server/serve.cpp` | `DSGB10_FORK_FALLBACK=1`이면 부모 세션이 누락된 텍스트 요청에 한해 사용 중이지 않은 메모리 세션에서 8,192토큰 이상 재사용할 수 있는 지점을 찾는다. |
 | `388874a` | `engine/server/serve.cpp`, `weave.h`, `tests/weave_model.cpp` | `DSGB10_PF_WARM_TURN=1`은 cache hit 8,192토큰 이상, 신규 128~1,024토큰인 CED 요청과 디코드 하나가 겹치면 인코더를 7~10층씩 실행하고 replay를 한 번에 처리한다. TP4 fair weave와 Engram yield가 필요하며 추가 요청이 대기하면 기존 교대 간격을 사용한다. 기본값은 꺼짐이다. |
@@ -227,7 +230,7 @@ DRY_RUN=1 ./start.sh
 
 ### Enabling CUDA 13.5 (optional, recommended)
 
-The engine automatically builds with `/usr/local/cuda-13.5` when present (providing **+2.5% to +4.8% faster cold prefill**, faster warm prefill, and faster decode across all concurrencies on GB10 `sm_121a` with 0-bit lossless parity), and falls back cleanly to your existing CUDA 13.0 toolkit if 13.5 is not installed.
+In this fork the engine builds with `/usr/local/cuda-13.5` only when `INSTALL_CUDA_135=1` is set, even if it is installed (upstream picks it up automatically; upstream reports **+2.5% to +4.8% faster cold prefill**, faster warm prefill, and faster decode across all concurrencies on GB10 `sm_121a` with 0-bit lossless parity), and uses your existing CUDA 13.0 toolkit otherwise.
 
 To install `cuda-toolkit-13-5` side-by-side and rebuild with CUDA 13.5, pass `--install-cuda-13-5` (or `INSTALL_CUDA_135=1`):
 
