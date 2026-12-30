@@ -28,7 +28,7 @@ class OverlapTest(unittest.TestCase):
 
     def test_gate(self):
         req = dict(request="x", prompt=100, cached=0, n=32, output="d", logprob="l")
-        base = dict(k=1, repeat=1, dec=[req], cold=req.copy(), warm=dict(req, cached=90))
+        base = dict(k=1, repeat=1, dec=[req], cold=req.copy(), warm=dict(req, cached=90), primes=[], short=[])
         for name in ("overlap_frame_ms", "overlap_arrival_ms", "frame_ms", "arrival_ms"):
             base[name] = {"p99": 100}
         trial = copy.deepcopy(base)
@@ -51,8 +51,11 @@ class OverlapTest(unittest.TestCase):
         def fake(messages, count, seed, ready=None):
             if ready:
                 ready.set()
-            times = [0, 2, 3, 5] if ready else [4, 5, 6]
-            return dict(start=0 if ready else 1, end=7, tokens=times, frames=times, n=count,
+            times = [0, 2, 3, 8] if ready else [6, 7, 8]
+            start = 0 if ready else 1
+            if seed % 1000 >= 200:
+                start += (0.7, 1.9, 3.1, 4.3)[seed % 10]
+            return dict(start=start, end=9, tokens=times, frames=times, n=count,
                         prompt=10, cached=8 if len(messages) > 1 else 0, text="test",
                         request=b.digest([messages, seed]), output="d", logprob="lp")
 
@@ -66,6 +69,10 @@ class OverlapTest(unittest.TestCase):
             with patch.object(b, "metrics", side_effect=[0, 4]):
                 with self.assertRaisesRegex(RuntimeError, "request count"):
                     b.run(1, 1)
+            with patch.object(b, "metrics", side_effect=[0, 11]), patch.object(b.time, "sleep"):
+                mixed = b.run(1, 1, True)
+                self.assertEqual(len(mixed["short"]), 4)
+                b.check(mixed, mixed)
 
 
 if __name__ == "__main__":

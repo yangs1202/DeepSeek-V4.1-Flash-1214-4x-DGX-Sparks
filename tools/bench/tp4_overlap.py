@@ -118,14 +118,24 @@ def summary(r):
                 arrival_ms=gaps([r], "tokens"), frame_ms=gaps([r], "frames"))
 
 
-def run(k, repeat):
+def run(k, repeat, mixed=False):
     before = metrics()
-    key = "engram-yield/C%d/r%d" % (k, repeat)
+    key = ("nest" if mixed else "engram-yield") + "/C%d/r%d" % (k, repeat)
     seed = 1000*k + 10*repeat
+    offsets = (0.7, 1.9, 3.1, 4.3) if mixed else ()
+    primes, followups = [], []
+    for i in range(len(offsets)):
+        tag = "%s/s%d" % (key, i)
+        prompt = "[bench %s s%d] Notes:\n\n%s\n\nName one word from the notes." % (key, i, filler(tag, 4000))
+        first = [dict(role="user", content=prompt)]
+        primed = stream(first, 16, seed+100+i)
+        primes.append(summary(primed))
+        extra = "More notes:\n\n%s\n\nWhich word is new here?" % filler(tag+"/next", 1200)
+        followups.append(first+[dict(role="assistant", content=primed["text"]), dict(role="user", content=extra)])
     long = "[bench %s long] Read the records below.\n\n%s\n\nIn one sentence, which word appears most often?" % (
         key, filler(key, 240000))
     events = [threading.Event() for _ in range(k)]
-    with concurrent.futures.ThreadPoolExecutor(k) as pool:
+    with concurrent.futures.ThreadPoolExecutor(k+1+len(offsets)) as pool:
         jobs = []
         for i, event in enumerate(events):
             msg = "[bench %s d%d] Write a long, detailed story about %s. Keep going with new chapters; do not stop." % (
@@ -134,19 +144,30 @@ def run(k, repeat):
         for event in events:
             if not event.wait(30):
                 raise RuntimeError("decoder did not start")
-        cold = stream([dict(role="user", content=long)], 32, seed+8)
+        start = time.monotonic()
+        big = pool.submit(stream, [dict(role="user", content=long)], 32, seed+8)
+        small = []
+        for i, offset in enumerate(offsets):
+            time.sleep(max(0, start + offset - time.monotonic()))
+            small.append(pool.submit(stream, followups[i], 32, seed+200+i))
+        cold = big.result()
+        short = [j.result() for j in small]
         dec = [j.result() for j in jobs]
     follow = [dict(role="user", content=long), dict(role="assistant", content=cold["text"]),
               dict(role="user", content="More records:\n\n%s\n\nNow list the three rarest words." % filler(key+"/follow", 8000))]
     warm = stream(follow, 32, seed+9)
-    if metrics()-before != k+2 or cold["cached"] or not warm["cached"]:
+    if metrics()-before != k+2+2*len(offsets) or cold["cached"] or not warm["cached"]:
         raise RuntimeError("request count or cache state mismatch")
     a, b = cold["start"], cold["frames"][0]
+    for r, offset in zip(short, offsets):
+        if not r["cached"] or r["start"] >= b or abs(r["start"]-a-offset) > .1:
+            raise RuntimeError("short outside expected overlap or cache miss")
     if any(r["end"] <= a or not (r["frames"][0] <= a) for r in dec):
         raise RuntimeError("missing decoder")
-    wall = max(r["end"] for r in dec+[cold])-min(r["start"] for r in dec)
+    wall = max(r["end"] for r in dec+[cold]+short)-min(r["start"] for r in dec)
     return dict(k=k, repeat=repeat, cold=summary(cold), warm=summary(warm), dec=list(map(summary, dec)),
-                combined_tps=k*1024/wall, total_tps=(k*1024+64)/(warm["end"]-min(r["start"] for r in dec)),
+                primes=primes, short=list(map(summary, short)), combined_tps=k*1024/wall,
+                total_tps=(k*1024+64+32*len(short))/(warm["end"]-min(r["start"] for r in dec)),
                 overlap_frame_ms=gaps(dec, "frames", a, b), overlap_arrival_ms=gaps(dec, "tokens", a, b),
                 frame_ms=gaps(dec, "frames"), arrival_ms=gaps(dec, "tokens"))
 
@@ -154,7 +175,9 @@ def run(k, repeat):
 def check(base, trial):
     if (base["k"], base["repeat"]) != (trial["k"], trial["repeat"]):
         raise RuntimeError("scenario mismatch")
-    for x, y in zip(base["dec"]+[base["cold"], base["warm"]], trial["dec"]+[trial["cold"], trial["warm"]], strict=True):
+    def requests(row):
+        return row["dec"]+[row["cold"], row["warm"]]+row["primes"]+row["short"]
+    for x, y in zip(requests(base), requests(trial), strict=True):
         for key in ("request", "prompt", "cached", "n", "output", "logprob"):
             if x[key] != y[key]:
                 raise RuntimeError(key+" mismatch")
@@ -166,6 +189,7 @@ def check(base, trial):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--baseline")
+    p.add_argument("--mixed", action="store_true", help="add four staggered warm short requests")
     p.add_argument("--execute-isolated", action="store_true", required=True)
     args = p.parse_args()
     refs = {}
@@ -182,7 +206,7 @@ if __name__ == "__main__":
     for c in (1, 2, 6, 8):
         for rep in (1, 2, 3):
             try:
-                trial = run(c, rep)
+                trial = run(c, rep, args.mixed)
                 print(json.dumps(trial), flush=True)
                 if refs:
                     check(refs[c, rep], trial)
