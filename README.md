@@ -103,6 +103,7 @@ ENGINE_EXTRA_ARGS+=" --setenv DSGB10_FORK_FALLBACK=1"
 
 | 커밋 | 파일 | 내용 |
 |---|---|---|
+| CPU 실험 | `engine/server/tests/weave_wall_test.cpp` | 레이어 병합 시간 예산과 중첩 프리필의 대기 반례를 합성 입력으로 검사한다. 서버에 연결되지 않으며 실행 명령은 파일 상단에 있다. |
 | `5f38885` | `engine/server/serve.cpp` | 생성 중인 부모와 8,192토큰 이상을 공유한 텍스트 분기에서 처음 재사용량이 0이면 부모 KV를 저장한 직후 복원 지점을 다시 선택한다. |
 | 실험 (기본 꺼짐) | `engine/server/serve.cpp` | `DSGB10_FORK_FALLBACK=1`이면 부모 세션이 누락된 텍스트 요청에 한해 사용 중이지 않은 메모리 세션에서 8,192토큰 이상 재사용할 수 있는 지점을 찾는다. |
 | `388874a` | `engine/server/serve.cpp`, `weave.h`, `tests/weave_model.cpp` | `DSGB10_PF_WARM_TURN=1`은 cache hit 8,192토큰 이상, 신규 128~1,024토큰인 CED 요청과 디코드 하나가 겹치면 인코더를 7~10층씩 실행하고 replay를 한 번에 처리한다. TP4 fair weave와 Engram yield가 필요하며 추가 요청이 대기하면 기존 교대 간격을 사용한다. 기본값은 꺼짐이다. |
