@@ -19,6 +19,8 @@ import sys
 import tempfile
 import time
 
+VERSION = 0x0F000002  # frontend_protocol.h kVersion
+
 
 def send_frame(peer, kind, payload):
     peer.sendall(struct.pack("<IHH", len(payload), kind, 0) + payload)
@@ -183,9 +185,9 @@ def main(binary, tokenizer):
             peer, _ = listener.accept()
             with peer, peer.makefile("rb") as reader:
                 peer.settimeout(6)
-                assert read_frame(reader) == (0x01, struct.pack("<II", 1, 0))  # HELLO
+                assert read_frame(reader) == (0x01, struct.pack("<II", VERSION, 0))  # HELLO
                 name = b"metrics-test"
-                send_frame(peer, 0x81, struct.pack("<IIIIII", 1, 4096, 150000, 1, 64, len(name)) + name)
+                send_frame(peer, 0x81, struct.pack("<IIIIII", VERSION, 4096, 150000, 1, 64, len(name)) + name)
                 exercise(port, peer, reader, token)
         finally:
             if server.poll() is None:

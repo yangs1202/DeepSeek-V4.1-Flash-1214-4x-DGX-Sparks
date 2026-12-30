@@ -7,7 +7,10 @@
 
 namespace fe {
 
-constexpr uint32_t kVersion = 1;
+// This fork's own numbers, clear of upstream's (1, 2, ...). Version 1 is ambiguous: upstream v1.10 and this fork
+// before it both say 1 and give SubmitFlags 32 and 64 other meanings, so neither side can tell them apart; both
+// are refused at HELLO. Raise it with every change of a frame or a flag.
+constexpr uint32_t kVersion = 0x0F000002;
 constexpr const char* kDefaultSocket = "/tmp/dsgb10-engine.sock";
 
 enum MsgType : uint16_t {

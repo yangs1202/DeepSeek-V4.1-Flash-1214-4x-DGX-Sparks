@@ -130,6 +130,7 @@ double unix_now() { return std::chrono::duration<double>(std::chrono::system_clo
 struct Conn {
   const int fd;
   std::atomic<bool> dead{false};
+  bool hello = false;  // its HELLO was of our version (Io's reader only)
   std::mutex mu;
   std::set<uint64_t> cancel;  // CANCELs received (ids are per connection)
   explicit Conn(int f) : fd(f) {}
@@ -336,9 +337,14 @@ class Io {
       if (p.size() < sizeof hi) return false;
       std::memcpy(&hi, p.data(), sizeof hi);
       if (hi.version != fe::kVersion) {
-        std::fprintf(stderr, "serve: front-end speaks version %u, not %u\n", hi.version, fe::kVersion);
+        std::fprintf(stderr, "serve: front-end speaks version %u, not %u: deploy both from the same build\n", hi.version,
+                     fe::kVersion);
         return false;
       }
+      c->hello = true;
+    } else if (!c->hello) {
+      std::fprintf(stderr, "serve: front-end sent frame 0x%x before its HELLO\n", h.type);
+      return false;
     } else if (h.type == fe::kSubmit) {
       Event e;
       Request& r = e.rq;

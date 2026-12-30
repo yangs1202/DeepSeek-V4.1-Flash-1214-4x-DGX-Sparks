@@ -20,7 +20,9 @@ stream socket that rank 0 listens on. The message layouts are in
 
 - Payloads are a fixed struct (a multiple of 8 bytes) followed by arrays in the order given below.
   All integers are little-endian, floats are IEEE `float`. There is no padding between arrays.
-- Both sides send `HELLO` first and close the connection if the other side's `version` differs.
+- Both sides send `HELLO` first and close the connection if the other side's `version` differs; a frame
+  before `HELLO` closes it too. This fork's version is `0x0F000002`. Version 1 is refused: upstream v1.10
+  and this fork before it both say 1 but disagree on flags 32, 64 and 128. Deploy both from one build.
 - Either side may close the socket at any time. The front-end reconnects with backoff and fails the
   requests that were in flight; rank 0 cancels everything the old connection submitted.
 - Rank 0 must never block on the socket: the front-end reads continuously. Frames from rank 0 for

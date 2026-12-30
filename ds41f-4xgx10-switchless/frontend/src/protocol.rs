@@ -4,7 +4,9 @@
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-pub const VERSION: u32 = 1;
+/// This fork's own numbers (frontend_protocol.h `kVersion`): 1 is refused, since upstream v1.10 and this
+/// fork before it both say 1 with other meanings for flags 32 and 64.
+pub const VERSION: u32 = 0x0F00_0002;
 pub const DEFAULT_SOCKET: &str = "/tmp/dsgb10-engine.sock";
 /// Up to 100 image spans, plus room for a 1M-token prompt and framing.
 pub const MAX_FRAME: usize = crate::vision::MAX_IMAGES * crate::vision::MAX_IMAGE_ROWS * crate::vision::IMAGE_DIM * 2 + (8 << 20);
