@@ -20,7 +20,9 @@ stream socket that rank 0 listens on. The message layouts are in
 
 - Payloads are a fixed struct (a multiple of 8 bytes) followed by arrays in the order given below.
   All integers are little-endian, floats are IEEE `float`. There is no padding between arrays.
-- Both sides send `HELLO` first and close the connection if the other side's `version` differs.
+- Both sides send `HELLO` first and close the connection if the other side's `version` differs; a frame
+  before `HELLO` closes it too. This fork's version is `0x0F000002`. Version 1 is refused: upstream v1.10
+  and this fork before it both say 1 but disagree on flags 32, 64 and 128. Deploy both from one build.
 - Either side may close the socket at any time. The front-end reconnects with backoff and fails the
   requests that were in flight; rank 0 cancels everything the old connection submitted.
 - Rank 0 must never block on the socket: the front-end reads continuously. Frames from rank 0 for
@@ -55,7 +57,8 @@ struct SubmitHeader {            // 72 bytes
   float    top_p;                // 1 = off
   uint32_t top_k;                // 0 = off
   uint32_t max_new_tokens;       // >= 1; the front-end has already clamped it to the context
-  uint32_t flags;                // 1 SEED, 2 KEEP, 4 LOGPROBS, 8 IMAGES, 16 PREDICTION, 32 SCHEDULER_STATS, 64 IMAGES_SPARSE
+  uint32_t flags;                // 1 SEED, 2 KEEP, 4 LOGPROBS, 8 IMAGES, 16 PREDICTION, 32 SCHEDULER_STATS, 64 IMAGES_SPARSE,
+                                 // 128|256 BURST (a 2-bit count)
   uint32_t n_top_logprobs;       // 0..20, with LOGPROBS
   uint32_t prefix_hint;          // prompt tokens the front-end expects to match the session
   uint32_t n_stop_ids;           // token ids that end generation (the front-end sends EOS here)
@@ -93,7 +96,11 @@ The wait times are already included in `prefill_us` and `decode_us`, respectivel
 With sparse image support advertised in HELLO_ENGINE, IMAGES_SPARSE adds a 128-bit presence
 mask after the image spans. Only present spans carry rows. If the actual reused prefix does not
 cover an omitted span, NEED_IMAGES (5) returns the restart position for a single retry.
-This fork keeps bit 32 for scheduler statistics. Deploy the matching engine and front-end together.
+BURST is min(requests in flight or waiting - 1, 3) for a cold prompt of 9..127 tokens, else 0. Rank 0 may wait
+up to `DSGB10_PF_BURST_US` (2 ms) for that many short prompts and run them in one pass; it changes no result.
+
+This fork keeps bit 32 for scheduler statistics and so has IMAGES_SPARSE at 64 and BURST at bits 7..8, where
+upstream has 32 and bits 6..7. Deploy the matching engine and front-end together.
 
 ## Requests
 

@@ -7,7 +7,7 @@
 # and WORKER3 in physical ring order and point FLEET_FILE at your switchless ring fleet.conf.
 #
 # Usage:
-#   ./start-switchless.sh [start|restart]
+#   ./start-switchless.sh [start|restart] [--install-cuda-13-5]
 #   DRY_RUN=1 ./start-switchless.sh
 set -euo pipefail
 case "${1:-}" in

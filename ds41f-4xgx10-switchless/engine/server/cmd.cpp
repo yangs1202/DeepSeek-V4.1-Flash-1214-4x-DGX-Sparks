@@ -199,10 +199,25 @@ uint64_t run_prefill(model::Model& m, const Cmd& c) {
   return n;
 }
 
-void run_prefill_pair(model::Model& m, const Cmd& c, uint64_t* out0, uint64_t* out1) {
+void run_prefill_pair(model::Model& m, const Cmd& c, uint64_t* out0, uint64_t* out1,
+                      int* out_row0, int* out_row1) {
   if (c.flags & kPfFresh) m.prefill_fresh();
   m.prefill_pair(c.slot, c.rows, c.handle, (c.flags & kPfSample) ? &c.sp : nullptr, c.slot2, c.rows2, c.handle2,
-                 (c.flags & kPfSample2) ? &c.sp2 : nullptr, c.pf_lbeg, c.pf_lend, out0, out1);
+                 (c.flags & kPfSample2) ? &c.sp2 : nullptr, c.pf_lbeg, c.pf_lend, out0, out1, out_row0, out_row1);
+}
+
+void run_prefill_pack(model::Model& m, const Cmd& c, uint64_t* outs, int* out_rows) {
+  if (c.flags & kPfFresh) m.prefill_fresh();
+  if (c.pack_n < 2 || c.pack_n > model::Model::kMaxPackSegs)
+    die("run_prefill_pack: bad pack_n=%d", c.pack_n);
+  model::Model::PackSeg segs[model::Model::kMaxPackSegs];
+  for (int i = 0; i < c.pack_n; ++i) {
+    segs[i].slot = c.pack_slot[i];
+    segs[i].rows = c.pack_rows[i];
+    segs[i].handle = c.pack_handle[i];
+    segs[i].sp = ((c.pack_sample_mask >> i) & 1u) ? &c.pack_sp[i] : nullptr;
+  }
+  m.prefill_pack(segs, c.pack_n, c.pf_lbeg, c.pf_lend, outs, out_rows);
 }
 
 uint64_t run_rows(model::Model& m, const Cmd& c) {
@@ -1562,9 +1577,21 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
     } else if (c.op == kCmdPrefillPair) {
       wd.started = now_s();
       uint64_t n0 = ~0ull, n1 = ~0ull;
-      run_prefill_pair(m, c, &n0, &n1);
+      int r0 = 0, r1 = 0;
+      run_prefill_pair(m, c, &n0, &n1, &r0, &r1);
       if (n0 != ~0ull) m.wait(n0);
-      if (n1 != ~0ull) m.wait(n1);
+      if (n1 != ~0ull && n1 != n0) m.wait(n1);
+      m.drain();
+      wd.started = 0;
+    } else if (c.op == kCmdPrefillPack) {
+      wd.started = now_s();
+      uint64_t ns[model::Model::kMaxPackSegs];
+      int rs[model::Model::kMaxPackSegs] = {};
+      for (auto& k : ns) k = ~0ull;
+      run_prefill_pack(m, c, ns, rs);
+      uint64_t last_w = ~0ull;
+      for (int i = 0; i < c.pack_n && i < model::Model::kMaxPackSegs; ++i)
+        if (ns[i] != ~0ull && ns[i] != last_w) m.wait(ns[i]), last_w = ns[i];
       m.drain();
       wd.started = 0;
     } else if (c.op == kCmdRows) {

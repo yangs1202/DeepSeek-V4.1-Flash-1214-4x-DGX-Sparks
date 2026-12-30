@@ -245,7 +245,7 @@ __device__ __forceinline__ void score_tile_row(const TileKeys& k, const uint8_t 
 }
 
 template <int RB>
-__global__ void __launch_bounds__(128) score_kernel(ScoreArgs a) {
+__device__ __forceinline__ void score_kernel_body(const ScoreArgs& a) {
   __shared__ __align__(16) uint8_t sq[RB][kIdxHeads][64];
   __shared__ uint32_t ssc[RB][kIdxHeads];
   __shared__ float sw[RB][kIdxHeads];
@@ -280,6 +280,11 @@ __global__ void __launch_bounds__(128) score_kernel(ScoreArgs a) {
                      a.bkeys ? a.bkeys + (size_t)(r0 + rr) * a.bkeys_stride : nullptr, lane);
   }
 }
+
+__global__ void __launch_bounds__(128, 12) score_kernel_r1(ScoreArgs a) { score_kernel_body<1>(a); }
+
+template <int RB>
+__global__ void __launch_bounds__(128) score_kernel(ScoreArgs a) { score_kernel_body<RB>(a); }
 
 // ---- selection ------------------------------------------------------------------------------------
 // One CTA per row, three passes over the keys: a 2048-bin histogram of key>>5 finds the bin holding the
@@ -918,7 +923,7 @@ void index_score(const IndexQ& q, const int* pos, int rows, int ratio, IndexKeys
   ScoreArgs a{q.q, q.sc, q.w, pos, rows, ratio, ik.k, reinterpret_cast<const uint32_t*>(ik.sc), scan.part,
               scan.nparts, scan.blocks, scan.nblocks, keys, keys_stride, bkeys, bkeys_stride, nullptr, 0};
   if (scan.blocks || rows == 1) {
-    score_kernel<1><<<dim3(padded / kScorePos, rows), 128, 0, s>>>(a);
+    score_kernel_r1<<<dim3(padded / kScorePos, rows), 128, 0, s>>>(a);
   } else {
     score_kernel<8><<<dim3(padded / kScorePos, (rows + 7) / 8), 128, 0, s>>>(a);
   }

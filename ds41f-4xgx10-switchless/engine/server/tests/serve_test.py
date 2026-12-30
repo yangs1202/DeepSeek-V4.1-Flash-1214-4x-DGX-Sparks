@@ -22,6 +22,7 @@ import struct
 import sys
 import time
 
+VERSION = 0x0F000002  # frontend_protocol.h kVersion
 HELLO, SUBMIT, CANCEL, RELEASE = 0x01, 0x02, 0x03, 0x04
 HELLO_E, TOKENS, DONE = 0x81, 0x82, 0x83
 F_SEED, F_KEEP, F_LOGPROBS = 1, 2, 4
@@ -47,7 +48,7 @@ class Engine:
         assert t == HELLO_E, t
         ver, self.max_ctx, vocab, eos, max_sess, nl = struct.unpack('<6I', p[:24])
         self.name = p[24:24 + nl].decode()
-        self.send(HELLO, struct.pack('<II', 1, 0))
+        self.send(HELLO, struct.pack('<II', VERSION, 0))
         self.next_id = 1
 
     def send(self, t, payload):

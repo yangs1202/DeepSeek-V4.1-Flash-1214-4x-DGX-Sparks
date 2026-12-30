@@ -220,6 +220,11 @@ struct Model::Impl {
   // Options::l2pf (kernels/l2pf.cu): the L2 prefetch's side stream and its progress
   cudaStream_t sc = nullptr;
   dsk::L2pfState* l2s = nullptr;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13050
+  // Optional CUDA 13.5 Green Contexts (DSGB10_GREEN_CTX) owning st, sa, sb, sc.
+  cudaExecutionContext_t gctx[4] = {};
+  int ngctx = 0;
+#endif
 
   // Engram
   const engram::HashMap* emap = nullptr;
@@ -368,6 +373,8 @@ struct Model::Impl {
   uint64_t run_step(uint64_t n, int R, int ctx, uint32_t flags, Sink* sink, int pos0);
   // fill the next StepIn slot (the step's number n) and record its Engram seqs
   ops::StepIn& next_in(uint64_t n, int R, int pos0, const int32_t* tokens, const Sampling& sp);
+  ops::StepIn& next_in_pack(uint64_t n, int m, const int* pos, const int32_t* tokens, const int* units,
+                            const int* slots, const Sampling* const* sps);
   void engram_late(int pos0, int R, const int32_t* tokens);
   const ops::SampleOut& wait(uint64_t n);
   void wait_done(uint64_t n) {  // step n has finished (its StepIn slot and Engram buffers are free)
@@ -394,12 +401,12 @@ struct Model::Impl {
   void index_prep_p(int L, int M, bool wpf_ready = false);
   // win_lo >= 0: CED's decoder replay (the window starts at win_lo with nothing before it; layer 20's
   // compressor ran in the encoder chunks)
-  void prefill_engram_pair(int u0, int M0, int u1, int M1, int set);
+  void prefill_engram_pack(const int* units, const int* lens, int nseg, int set);
   void attention_p(int L, int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1);
-  void attention_p_pair(int L, int s0, int M0, int s1, int M1);
+  void attention_p_pack(int L, const int* slots, const int* lens, int nseg);
   void local_wob_rs_p(int L, int M, bool do_rs_join, bool prof);
-  bool ffn_p(int L, int M, int bos2 = -1, bool allow_pre_engram = true, const int* term_rows = nullptr,
-             int term_n = -1);
+  bool ffn_p(int L, int M, const int* bos_rows = nullptr, int n_bos = 0, bool allow_pre_engram = true,
+             const int* term_rows = nullptr, int term_n = -1);
   void ffn_front_ab_p(int L, int M, bool leave_ag1_async, const uint8_t* sh0_yq = nullptr,
                       const uint8_t* sh0_ys = nullptr, int sh0_M0 = 0, int sh0_M1 = 0);
   uint64_t prefill_paired(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snap_pos);
@@ -409,8 +416,10 @@ struct Model::Impl {
                  uint8_t* rk_override = nullptr, uint8_t* rs_override = nullptr, int lin_off = 0);
   uint64_t prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced,
                    int lbeg = 0, int lend = 0);
+  void prefill_pack(const Model::PackSeg* segs, int nseg, int lbeg, int lend, uint64_t* outs, int* out_rows = nullptr);
   void prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int s1, int M1, int h1, const Sampling* sp1,
-                    int lbeg, int lend, uint64_t* out0, uint64_t* out1);
+                    int lbeg, int lend, uint64_t* out0, uint64_t* out1,
+                    int* out_row0 = nullptr, int* out_row1 = nullptr);
   uint64_t prefill_ced_replay(int P, const Sampling& sp, int handle, const std::vector<int>& snaps,
                               int lbeg = 0, int lend = 0);
   // CED (docs/ced.md): layer 20's compressor for an encoder chunk's rows; keeping the chunk's last
@@ -465,8 +474,8 @@ struct Model::Impl {
   // replay (of the chunk that samples) runs layers 37-39: its 128 rows, and a snapshot at its end.
   void spec_prefill_hidden(int L, int a, int M, const std::vector<int>& snaps);
   void spec_prefill_accept(int a, int M, int handle, const std::vector<int>& snaps, bool ced, bool sampled);
-  void spec_prefill_hidden_pair(int L, int M0, int M1);
-  void spec_prefill_accept_pair(int u0, int M0, int u1, int M1);
+  void spec_prefill_hidden_pack(int L, const int* lens, int nseg);
+  void spec_prefill_accept_pack(const int* units, const int* lens, int nseg);
   cudaGraphExec_t spec_graph(int ctx);
   void spec_graphs();
   void spec_fill(ops::StepIn& in, int mode, const SpecCfg& c, int limit);

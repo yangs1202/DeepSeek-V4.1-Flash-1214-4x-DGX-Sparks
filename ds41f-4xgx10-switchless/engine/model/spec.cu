@@ -19,6 +19,7 @@
 #include "model/nvtx.h"
 #include "model/prefill.h"
 #include "model/v17_flags.h"
+#include "model/v18_flags.h"
 #include "model/spec_batch.h"
 
 namespace model {
@@ -724,21 +725,21 @@ std::vector<PfGroup> pf_groups(int a, int M, int rq, std::vector<int> snaps, int
   return g;
 }
 struct PfPairGroup {
-  int seg, g0, pos, rows, owner, row;  // seg in {0,1}, g0 in packed [0, M0+M1), pos in [0, M_seg)
+  int seg, g0, pos, rows, owner, row;  // seg in [0, nseg), g0 in packed [0, sum M_i), pos in [0, M_seg)
 };
-std::vector<PfPairGroup> pf_groups_pair(int M0, int M1, int rq, int& per_rank) {
+std::vector<PfPairGroup> pf_groups_pack(const int* lens, int nseg, int rq, int& per_rank) {
   std::vector<PfPairGroup> g;
   int used[kRanks] = {};
-  const int offs[2] = {0, M0};
-  const int lens[2] = {M0, M1};
-  for (int seg = 0; seg < 2; ++seg) {
+  int off = 0;
+  for (int seg = 0; seg < nseg; ++seg) {
     for (int p = 0; p < lens[seg];) {
-      const int gg = offs[seg] + p;
+      const int gg = off + p;
       const int r = gg / rq;
       const int n = std::min({dspark::kMaxAcc, lens[seg] - p, (r + 1) * rq - gg});
       g.push_back({seg, gg, p, n, r, used[r]});
       used[r] += n, p += n;
     }
+    off += lens[seg];
   }
   per_rank = *std::max_element(used, used + kRanks);
   return g;
@@ -866,6 +867,7 @@ class RingComm final : public dspark::Comm {
     comm::allgather(ch_, send_, recv_, a.total, s);
     k_gather_unpack<<<std::min(64, kRanks * blocks), 256, 0, s>>>(a, recv_);
   }
+  size_t max_gather_bytes() const override { return std::min<size_t>(kBlock, ch_.cap / kRanks); }
   static int draft_ar_bulk_min(bool f32) {
     static int m[3] = {0, 32, 0};  // [0]=init, [1]=ffn(f32) default 32, [2]=attn(bf16) default 0 (fused hc faster)
     if (!m[0]) {
@@ -980,7 +982,7 @@ class RingComm final : public dspark::Comm {
   cudaStream_t pf_s_ = nullptr;
   cudaEvent_t pf_fork_ = nullptr, pf_join_ = nullptr;
   bool pf_used_ = false;
-  static constexpr uint32_t kBlock = 131072;  // wide64: the one-pass drafter's 80 rows of wq_a + wkv (72 KB)
+  static constexpr uint32_t kBlock = kRanks == 8 ? 524288 : 131072;  // TP=8: 512 KiB for <=48-group phase-batched accept
   comm::DevChannel ch_;
   uint32_t *send_, *recv_;
   float* f32_;
@@ -1339,26 +1341,68 @@ void Model::Impl::spec_prefill_accept(int a, int M, int handle, const std::vecto
   }
   Spec& sp = *spec;
   int C;
-  const auto gs = pf_groups(a, M, pf->rq, snaps, C);
+  const auto gs_raw = pf_groups(a, M, pf->rq, snaps, C);
   const comm::AgSeg seg{sp.pf_mh + (size_t)rank * C * dspark::kMainK, sp.pf_mh, (size_t)C * dspark::kMainK * 2};
   comm::allgather_multi(ch, &seg, 1, st);
+  // v24 Bet 1B: when q_rows_small sets pf->rq not divisible by kMaxAcc (2, 4, 6; or 10, 12, 14 on TP=4)
+  // with no interior snapshots and M <= kSpecPfRows, all M rows sit contiguously at sp.pf_mh[0..M)
+  // (rank r wrote rows [r*C, min(M, (r+1)*C)) at offset r*C).
+  // Coalesce into ceil(M/8) full 8-row groups matching q_rows(M) DSpark KV trajectories identically.
+  std::vector<PfGroup> gs_coal;
+  bool use_coal = false;
+  if (model::pf_small_opt() && (pf->rq % dspark::kMaxAcc) != 0 && C == pf->rq && M <= kSpecPfRows && gs_raw.size() > 1) {
+    bool has_interior = false;
+    for (int s : snaps)
+      if (s > a && s < a + M) has_interior = true;
+    if (!has_interior) {
+      const int end_snap = gs_raw.back().snap;
+      for (int off = 0; off < M; off += dspark::kMaxAcc) {
+        const int cnt = std::min(dspark::kMaxAcc, M - off);
+        gs_coal.push_back({a + off, cnt, 0, off, -1});
+      }
+      gs_coal.back().snap = end_snap;
+      use_coal = true;
+    }
+  }
+  const auto& gs = use_coal ? gs_coal : gs_raw;
   for (size_t i = 0; i < gs.size(); ++i) sp.pf_acc_h[2 * i] = gs[i].rows, sp.pf_acc_h[2 * i + 1] = gs[i].pos;
   // pinned staging: the next chunk's prefill() drains before it is written again
   CUDA_CHECK(cudaMemcpyAsync(sp.pf_acc, sp.pf_acc_h, gs.size() * 8, cudaMemcpyHostToDevice, st));
-  for (size_t i = 0; i < gs.size(); ++i) {
-    const PfGroup& g = gs[i];
-    sp.draft->accept(sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i,
-                     sp.pf_acc + 2 * i + 1, st);
-    if (g.snap >= 0) state_snap_spec(handle, g.snap);  // a snapshot's windows
+  if (model::pf_accept_batch() && gs.size() >= 2) {
+    std::vector<dspark::Draft::PrefillAccGroup> pg(gs.size());
+    for (size_t i = 0; i < gs.size(); ++i) {
+      const PfGroup& g = gs[i];
+      pg[i] = {sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i, sp.pf_acc + 2 * i + 1, -1};
+    }
+    struct SnapCtx {
+      Model::Impl* self;
+      const std::vector<PfGroup>* gs;
+      int handle;
+    } sctx{this, &gs, handle};
+    sp.draft->accept_prefill_groups(
+        pg.data(), (int)pg.size(), st,
+        [](int i, void* p) {
+          const auto* c = static_cast<const SnapCtx*>(p);
+          const int sn = (*c->gs)[i].snap;
+          if (sn >= 0) c->self->state_snap_spec(c->handle, sn);
+        },
+        &sctx);
+  } else {
+    for (size_t i = 0; i < gs.size(); ++i) {
+      const PfGroup& g = gs[i];
+      sp.draft->accept(sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i,
+                       sp.pf_acc + 2 * i + 1, st);
+      if (g.snap >= 0) state_snap_spec(handle, g.snap);  // a snapshot's windows
+    }
   }
 }
 
-void Model::Impl::spec_prefill_hidden_pair(int L, int M0, int M1) {
+void Model::Impl::spec_prefill_hidden_pack(int L, const int* lens, int nseg) {
   if (L < kSpecLayer0) return;
   Spec& sp = *spec;
   const Prefill& p = *pf;
   int C;
-  const auto gs = pf_groups_pair(M0, M1, p.rq, C);
+  const auto gs = pf_groups_pack(lens, nseg, p.rq, C);
   if (C > sp.pf_rows || (int)gs.size() > sp.pf_groups) {
     sync();
     cudaFree(sp.pf_mh);
@@ -1375,24 +1419,33 @@ void Model::Impl::spec_prefill_hidden_pair(int L, int M0, int M1) {
                           sp.pf_mh + ((size_t)rank * C + g.row) * dspark::kMainK, false, st);
 }
 
-void Model::Impl::spec_prefill_accept_pair(int u0, int M0, int u1, int M1) {
+void Model::Impl::spec_prefill_accept_pack(const int* units, const int* lens, int nseg) {
   Spec& sp = *spec;
   int C;
-  const auto gs = pf_groups_pair(M0, M1, pf->rq, C);
+  const auto gs = pf_groups_pack(lens, nseg, pf->rq, C);
   const comm::AgSeg seg{sp.pf_mh + (size_t)rank * C * dspark::kMainK, sp.pf_mh, (size_t)C * dspark::kMainK * 2};
   comm::allgather_multi(ch, &seg, 1, st);
   for (size_t i = 0; i < gs.size(); ++i) sp.pf_acc_h[2 * i] = gs[i].rows, sp.pf_acc_h[2 * i + 1] = gs[i].pos;
   CUDA_CHECK(cudaMemcpyAsync(sp.pf_acc, sp.pf_acc_h, gs.size() * 8, cudaMemcpyHostToDevice, st));
-  const int units[2] = {u0, u1};
-  int cur_u = -1;
-  for (size_t i = 0; i < gs.size(); ++i) {
-    const PfPairGroup& g = gs[i];
-    if (units[g.seg] != cur_u) {
-      cur_u = units[g.seg];
-      spec_use_slot(cur_u);
+  if (model::pf_accept_batch() && gs.size() >= 2) {
+    std::vector<dspark::Draft::PrefillAccGroup> pg(gs.size());
+    for (size_t i = 0; i < gs.size(); ++i) {
+      const PfPairGroup& g = gs[i];
+      pg[i] = {sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i, sp.pf_acc + 2 * i + 1,
+               units[g.seg]};
     }
-    sp.draft->accept(sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i,
-                     sp.pf_acc + 2 * i + 1, st);
+    sp.draft->accept_prefill_groups(pg.data(), (int)pg.size(), st);
+  } else {
+    int cur_u = -1;
+    for (size_t i = 0; i < gs.size(); ++i) {
+      const PfPairGroup& g = gs[i];
+      if (units[g.seg] != cur_u) {
+        cur_u = units[g.seg];
+        spec_use_slot(cur_u);
+      }
+      sp.draft->accept(sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i,
+                       sp.pf_acc + 2 * i + 1, st);
+    }
   }
   spec_use_slot(cur_unit);
 }

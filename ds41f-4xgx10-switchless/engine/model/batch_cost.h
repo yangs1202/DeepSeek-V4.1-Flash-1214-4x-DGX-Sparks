@@ -236,6 +236,59 @@ inline constexpr uint32_t kBatchCostUsTp8V18[ops::kMaxSess + 1][kBatchCostBucket
      47400, 51600, 54700, 62200, 63500, 70200, 77500, 82500},
 };
 
+// TP=8 v19 S=1..2 live-calibrated refit: matches live 8x GB10 step times with L2PF c0/c1 + single-rail +
+// MARKOV_PKT (removing the -0.2..-1.0 ms R=2..8 overestimate at S=1 and matching S=2 R=2..10).
+// S=3..16 remain identical to kBatchCostUsTp8V18 (preserving S=4's optimal R=7/R=9 sweet spots).
+inline constexpr uint32_t kBatchCostUsTp8V19Low[3][kBatchCostBuckets] = {
+    {0},
+    // S = 1 (live: R1:12.35 R2:13.95 R3:15.85 R4:17.52 R5:19.55 R6:20.90 R7:21.55 R8:22.42 ms)
+    {0, 12350, 13950, 15850, 17550, 19550, 20900, 21550, 22450, 23850, 25250, 26650, 28050, 29450, 30850, 32250, 33650,
+     39500, 44500, 49500, 56000, 58000, 65000, 72500, 90500},
+    // S = 2 (live: R2:14.65 R3:16.62 R4:18.24 R5:20.47 R6:22.11 R7:22.65 R8:24.60 R9:25.45 R10:26.55 ms)
+    {0, 12500, 14650, 16600, 18250, 20450, 22100, 22650, 24600, 25450, 26550, 28000, 29300, 30600, 31900, 33200, 34500,
+     40000, 45000, 50000, 56800, 58675, 65675, 73175, 91300},
+};
+
+// TP=8 v20 S=1..4 causal forced-R calibrated refit: measured via selection-bias-free uniform random R
+// truncation across S=1..4 on live 8x GB10. Preserves real hardware wave cliffs (R=4->5, R=7->8) and sweet
+// spots (R=7, R=9) while fixing V18's -0.85..-1.55 ms under-pricing at S=3..4 R=3..9 and fake R=9->10 cliff.
+// S=5..16 remain identical to kBatchCostUsTp8V18.
+inline constexpr uint32_t kBatchCostUsTp8V20Low[5][kBatchCostBuckets] = {
+    {0},
+    // S = 1 (causal: R1:12.35 R2:14.20 R3:16.06 R4:17.48 R5:19.58 R6:21.18 ms)
+    {0, 12350, 14200, 16050, 17500, 19600, 21200, 21850, 23600, 24950, 26300, 27650, 29000, 30350, 31700, 33050, 34400,
+     39500, 44500, 49500, 56000, 58000, 65000, 72500, 77500},
+    // S = 2 (causal: R2:14.98 R3:17.00 R4:18.54 R5:20.95 R6:22.13 R7:22.83 R8:25.02 R9:25.24 R10:26.65 ms)
+    {0, 12500, 14980, 17000, 18540, 20950, 22130, 22830, 25020, 25240, 26650, 28050, 29450, 30850, 32250, 33650, 35050,
+     40000, 45000, 50000, 56800, 58675, 65675, 73175, 78175},
+    // S = 3 (causal: R3:17.83 R4:19.23 R5:22.15 R6:23.48 R7:24.13 R8:26.26 R9:26.97 R10:27.63 R11:29.13 R12:30.62 R13:32.30 R14:32.93 R15:33.35 ms)
+    {0, 12600, 14720, 17830, 19230, 22150, 23480, 24130, 26260, 26970, 27630, 29130, 30620, 32300, 32930, 33350, 34800,
+     40400, 45500, 50500, 57500, 59325, 66325, 73825, 78825},
+    // S = 4 (causal: R4:20.05 R5:22.43 R6:24.26 R7:24.71 R8:27.08 R9:27.74 R10:28.85 R11:30.07 R12:31.37 R13:31.99 R14:33.41 R15:34.78 R16:35.34 Rb20:40.30 ms)
+    {0, 12600, 14560, 17390, 20050, 22430, 24260, 24710, 27080, 27740, 28850, 30070, 31370, 31990, 33410, 34780, 35340,
+     40300, 45400, 50400, 57600, 60000, 67000, 74500, 79500},
+};
+
+// TP=8 v23 post-UNFUSED_R5 S=2..4 causal forced-R calibrated refit (Probe 4, 2x interleaved sweeps on live 8x GB10):
+// reflects UNFUSED_R5 R=5..8 savings, the real +1.47..+1.95 ms R=8->9 cliff, and R=8/R=10 sweet spots at S=2..4.
+// S=1 retains kBatchCostUsTp8V20Low[1] (live A/B proved lowering S=1 R=5..6 over-drafts Code T=0 C=1 by +0.2 rows / -1.0%);
+// S=5..16 retain kBatchCostUsTp8V18.
+inline constexpr uint32_t kBatchCostUsTp8V23Low[5][kBatchCostBuckets] = {
+    {0},
+    // S = 1 (unchanged from V20Low[1]: proven optimal for solo kGateNet across Prose T=1.0 and Code T=1.0/T=0)
+    {0, 12350, 14200, 16050, 17500, 19600, 21200, 21850, 23600, 24950, 26300, 27650, 29000, 30350, 31700, 33050, 34400,
+     39500, 44500, 49500, 56000, 58000, 65000, 72500, 77500},
+    // S = 2 (causal: R2:14.92 R3:16.89 R4:18.61 R5:19.99 R6:21.15 R7:22.48 R8:23.98 R9:25.52 R10:26.17 ms)
+    {0, 12200, 14920, 16890, 18610, 19990, 21150, 22480, 23980, 25520, 26170, 27600, 29000, 30400, 31800, 33200, 34600,
+     40000, 45000, 50000, 56800, 58675, 65675, 73175, 78175},
+    // S = 3 (causal: R3:17.95 R4:19.71 R5:21.19 R6:22.38 R7:24.03 R8:25.73 R9:27.20 R10:28.10 R11:29.22 R12:30.35 R13:31.80 R14:32.89 R15:34.35 ms)
+    {0, 12300, 14720, 17950, 19710, 21190, 22380, 24030, 25730, 27200, 28100, 29220, 30350, 31800, 32890, 34350, 35500,
+     40400, 45500, 50500, 57500, 59325, 66325, 73825, 78825},
+    // S = 4 (causal: R4:21.01 R5:22.22 R6:23.58 R7:25.61 R8:26.30 R9:28.25 R10:28.78 R11:30.95 R12:32.09 R13:33.29 R14:34.03 R15:35.29 R16:36.31 ms)
+    {0, 12300, 14560, 17500, 21010, 22220, 23580, 25610, 26300, 28250, 28780, 30950, 32090, 33290, 34030, 35290, 36310,
+     40300, 45400, 50400, 57600, 60000, 67000, 74500, 79500},
+};
+
 inline bool batch_tp8_cost_on() {
   static const bool on = [] {
     if constexpr (comm::kRanks != 8) return false;
@@ -248,6 +301,9 @@ inline bool batch_tp8_cost_on() {
 inline const uint32_t* batch_cost_row(int S) {
   const int sc = S < 1 ? 1 : (S > ops::kMaxSess ? ops::kMaxSess : S);
   if (!batch_tp8_cost_on()) return kBatchCostUsV7[sc];
+  if (sc >= 2 && sc <= 4 && tp8_cost_v23()) return kBatchCostUsTp8V23Low[sc];
+  if (sc <= 4 && tp8_cost_v20()) return kBatchCostUsTp8V20Low[sc];
+  if (sc <= 2 && tp8_cost_v19()) return kBatchCostUsTp8V19Low[sc];
   if (tp8_cost_v18()) return kBatchCostUsTp8V18[sc];
   return tp8_cost_v17() ? kBatchCostUsTp8V17[sc] : kBatchCostUsTp8[sc];
 }

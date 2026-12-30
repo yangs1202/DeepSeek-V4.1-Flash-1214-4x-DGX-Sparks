@@ -877,7 +877,7 @@ void test_mhc_rows() {
     }
     return h;
   };
-  for (int set = 0; set < 4; ++set) {
+  for (int set = 0; set < 5; ++set) {
     dsk::HcBoundary a;
     a.res = res.p, a.pre = pre.p, a.x_out = x.p, a.norm_w = nw.p;
     a.fn_parts = parts.p, a.scale = scale.p, a.base = base.p, a.pre_out = po.p, a.post_out = qo.p, a.comb_out = co.p;
@@ -891,23 +891,35 @@ void test_mhc_rows() {
     } else if (set == 2) {  // CED: layer 20's projection of the rows before the replay
       name = "post, no y";
       a.sub = sub.p, a.post = post.p, a.comb = comb.p;
-    } else {  // no projection: the last boundary
+    } else if (set == 3) {  // no projection: the last boundary
       name = "post, no projection";
       a.sub = sub.p, a.post = post.p, a.comb = comb.p, a.y = y.p, a.xq = xq.p, a.xs = xs.p;
       a.fn_parts = nullptr, a.scale = a.base = nullptr, a.pre_out = a.post_out = a.comb_out = nullptr;
+    } else {  // skip_x_write: non-kv/non-idx attention boundary
+      name = "post, skip_x_write";
+      a.sub = sub.p, a.post = post.p, a.comb = comb.p, a.y = y.p, a.xq = xq.p, a.xs = xs.p, a.proj_out = proj.p;
+      a.skip_x_write = true;
     }
-    for (int T : {1, 5, 16, 31, 32, 33, 56, 88, 128, 184, 344, 500, 512, kTmax}) {
-      const std::vector<uint8_t> ref = run(a, T, 32, 0);
+    for (int T : {1, 2, 3, 4, 5, 16, 31, 32, 33, 56, 88, 128, 184, 344, 500, 512, kTmax}) {
+      auto run_cmp = [&](int R, int pf) {
+        auto h = run(a, T, R, pf);
+        if (a.skip_x_write) {  // x_out (outs[1]) is intentionally discarded when skip_x_write is true
+          const size_t o0 = outs[0].row_bytes * T, o1 = outs[1].row_bytes * T;
+          std::fill(h.begin() + o0, h.begin() + o0 + o1, 0);
+        }
+        return h;
+      };
+      const std::vector<uint8_t> ref = run_cmp(32, 0);
       std::string bad;
       for (int R : {4, 8, 16, 32})
         for (int pf : {0, 3}) {
           if (R == 32 && pf == 0) continue;
-          if (run(a, T, R, pf) != ref) bad += " R" + std::to_string(R) + "/pf" + std::to_string(pf);
+          if (run_cmp(R, pf) != ref) bad += " R" + std::to_string(R) + "/pf" + std::to_string(pf);
         }
       if (T <= 512)  // the split kernel (hc_boundary_split), rows per CTA 4, 8, 16 and by the rows
         for (int R : {4, 8, 16, 0}) {
           dsk::hc_boundary_split(512, R);
-          if (run(a, T, 32, 0) != ref) bad += " split" + std::to_string(R);
+          if (run_cmp(32, 0) != ref) bad += " split" + std::to_string(R);
           dsk::hc_boundary_split(0);
         }
       if (!bad.empty()) ++g_failures;

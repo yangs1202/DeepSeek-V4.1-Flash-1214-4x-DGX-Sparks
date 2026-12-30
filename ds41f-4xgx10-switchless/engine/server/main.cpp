@@ -895,17 +895,17 @@ int main(int argc, char** argv) {
     ring.allgather_host(&my_cfg, all_cfg, sizeof my_cfg);
     for (int r = 1; r < comm::kRanks; ++r) {
       if (std::memcmp(&all_cfg[0], &all_cfg[r], sizeof my_cfg) != 0)
-        die("rank %d: startup config mismatch vs rank 0 (r0: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d pf_flags=0x%x ag_piece=%u v17=0x%x v18=0x%x; "
-            "r%d: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d pf_flags=0x%x ag_piece=%u v17=0x%x v18=0x%x)",
+        die("rank %d: startup config mismatch vs rank 0 (r0: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d pf_flags=0x%x ag_piece=%u v17=0x%x v18=0x%x fork=0x%x; "
+            "r%d: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d pf_flags=0x%x ag_piece=%u v17=0x%x v18=0x%x fork=0x%x)",
             a.rank, all_cfg[0].wide_ar, all_cfg[0].wide_ar2, all_cfg[0].bulk_min_ffn, all_cfg[0].bulk_min_attn,
             all_cfg[0].fuse_mask, all_cfg[0].attn_elide, all_cfg[0].draft_bulk_ffn, all_cfg[0].draft_bulk_attn,
             all_cfg[0].pf_toa, all_cfg[0].wide_rows, all_cfg[0].channel_cap, all_cfg[0].pf_segment,
             all_cfg[0].verified_publish, all_cfg[0].pf_layout_flags, all_cfg[0].ag_piece, all_cfg[0].v17_flags,
-            all_cfg[0].v18_flags, r, all_cfg[r].wide_ar, all_cfg[r].wide_ar2, all_cfg[r].bulk_min_ffn,
+            all_cfg[0].v18_flags, all_cfg[0].fork_flags, r, all_cfg[r].wide_ar, all_cfg[r].wide_ar2, all_cfg[r].bulk_min_ffn,
             all_cfg[r].bulk_min_attn, all_cfg[r].fuse_mask, all_cfg[r].attn_elide, all_cfg[r].draft_bulk_ffn,
             all_cfg[r].draft_bulk_attn, all_cfg[r].pf_toa, all_cfg[r].wide_rows, all_cfg[r].channel_cap,
             all_cfg[r].pf_segment, all_cfg[r].verified_publish, all_cfg[r].pf_layout_flags, all_cfg[r].ag_piece,
-            all_cfg[r].v17_flags, all_cfg[r].v18_flags);
+            all_cfg[r].v17_flags, all_cfg[r].v18_flags, all_cfg[r].fork_flags);
     }
   }
   check_copy_config(ring, a);

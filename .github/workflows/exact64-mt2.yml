@@ -27,6 +27,8 @@ jobs:
           for ranks in 4 8; do
             g++ -std=c++17 -O2 -I. -DDSGB10_RANKS="$ranks" model/tests/exact64_mt2_test.cpp -o "$test_bin"
             "$test_bin" 0
+            DSGB10_STATE_BATCH_COPY=0 "$test_bin" 0
+            DSGB10_STATE_BATCH_COPY=1 "$test_bin" 0
             DSGB10_EXACT64_MT2=1 "$test_bin" 1
             DSGB10_V18=0 DSGB10_EXACT64_MT2=1 "$test_bin" 0
             for value in '' 0 2 1x; do

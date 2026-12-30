@@ -223,6 +223,37 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn an_engine_of_another_protocol_version_is_refused() {
+        // 1: upstream v1.10's engine, and this fork's before it
+        for (version, ok) in [(1, false), (2, false), (VERSION, true)] {
+            let (socket, mut peer) = UnixStream::pair().unwrap();
+            let (info, _) = watch::channel(None);
+            let inner = Arc::new(Inner {
+                path: PathBuf::new(),
+                conn: Mutex::new(Conn::default()),
+                next_req: AtomicU64::new(1),
+                generation_tokens: AtomicU64::new(0),
+                info,
+            });
+            let client = EngineClient { inner: inner.clone() };
+            let task = tokio::spawn(async move { connection(&inner, socket).await });
+            // the bytes an engine refuses or takes: never version 1
+            let (ty, _, payload) = read_frame(&mut peer).await.unwrap().unwrap();
+            assert_eq!((ty, &payload[..4]), (crate::protocol::T_HELLO, &0x0F00_0002u32.to_le_bytes()[..]));
+            let hello = Frame::HelloEngine(HelloEngine { version, max_context: 128, vocab_size: 10, eos_id: 1, max_sessions: 2, name: "test".into(), caps: 1 });
+            peer.write_all(&hello.encode()).await.unwrap();
+            if ok {
+                assert!(client.wait_connected(Duration::from_secs(2)).await.is_some());
+                task.abort();
+            } else {
+                let e = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap_err();
+                assert!(e.contains("protocol version"), "{e}");
+                assert!(client.wait_connected(Duration::ZERO).await.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn generation_counts_tokens_before_delivery_and_after_receiver_drop() {
         tokio::time::timeout(Duration::from_secs(3), async {
             let (socket, mut peer) = UnixStream::pair().unwrap();

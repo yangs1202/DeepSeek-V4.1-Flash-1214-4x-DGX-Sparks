@@ -1503,6 +1503,12 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
     if !p.ignore_eos {
         stop_ids.push(info.eos_id);
     }
+    let (gate_in_flight, gate_waiting) = app.gate.load();
+    let burst_hint = if plan.reused == 0 && plan.ids.len() >= 9 && plan.ids.len() <= 127 {
+        gate_in_flight.saturating_add(gate_waiting).saturating_sub(1).min(3)
+    } else {
+        0
+    };
     let submit = Submit {
         req_id: 0,
         session_id: plan.session_id,
@@ -1515,7 +1521,8 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         flags: FLAG_KEEP
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs { FLAG_LOGPROBS } else { 0 }
-            | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION },
+            | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION }
+            | (burst_hint << crate::protocol::FLAG_BURST_SHIFT),
         n_top_logprobs: p.top_logprobs,
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),

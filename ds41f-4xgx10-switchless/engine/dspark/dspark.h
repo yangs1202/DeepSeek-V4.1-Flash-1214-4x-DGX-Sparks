@@ -198,6 +198,8 @@ class Comm {
  public:
   virtual ~Comm() = default;
   virtual void all_gather(const GatherSeg* segs, int n, cudaStream_t s) = 0;
+  // Maximum per-rank payload bytes accepted by a single all_gather() call (SIZE_MAX if unbounded).
+  virtual size_t max_gather_bytes() const { return SIZE_MAX; }
   // dst [n] = bf16(the fp32 sum over the ranks of src [n], in rank order); src bf16 (f32 false) or fp32 partials
   virtual void all_reduce(const void* src, bool f32, uint16_t* dst, size_t n, cudaStream_t s) = 0;
   // Optional fused all_reduce + attn::hc_post: returns true if executed (dst [rows][4][kDim], optional sub [rows][kDim]).
@@ -303,6 +305,17 @@ class Draft {
   // once for up to max_rows accepted rows and scatters each row r < *count to (slot[r], pos[r]).
   void accept_batch(const uint16_t* mh, const int* src_rows, const int* pos, const int* slot, const int* count,
                     int max_rows, cudaStream_t s);
+  // Phase-batched prefill accept over ng groups of 1..kMaxAcc rows: runs the exact 8-row main_proj and
+  // main_norm+3x wkv GEMV kernels while collapsing per-group all_gathers into 2 collectives per chunk (<=48 groups).
+  // Phase 3 writes KV rings in exact group order (switching slot when >=0) and invokes on_group_done(idx, cb_ctx).
+  struct PrefillAccGroup {
+    const uint16_t* mh;
+    const int* count;
+    const int* pos0;
+    int slot;  // >= 0: switch active draft slot before writing KV; < 0: keep current slot
+  };
+  void accept_prefill_groups(const PrefillAccGroup* groups, int ng, cudaStream_t s,
+                             void (*on_group_done)(int, void*) = nullptr, void* cb_ctx = nullptr);
   // The draft after the anchor p: *token (the token at p + 1) and four noise tokens at positions p + 1 .. p + 5
   // through the blocks and the head; then tokens() holds d1..d5, greedy drafts for positions p + 2 .. p + 6.
   // `slot` as accept()'s (kDraft entries, all the anchor's session's).
