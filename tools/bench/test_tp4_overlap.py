@@ -23,22 +23,24 @@ class OverlapTest(unittest.TestCase):
             b.main()
             self.assertEqual(stream.call_count, 2)
             self.assertEqual(stream.call_args.args[1:], (32, 42))
+            self.assertEqual(stream.call_args.args[0][0]["content"], "[bench warmup] " + b.story(0))
             self.assertEqual(stdout.getvalue(), "")
             run.assert_not_called()
 
     def test_exact_warmup_coverage(self):
         # Synthetic SSE shapes. The failed run retained counts, not the wire events.
-        def replay(groups, completion=32, finish="length", done=True, value=-1.0):
+        def replay(groups, completion=32, finish="length", done=True, value=-1.0, reasoning=0, token=b"A"):
             def data(obj):
                 return ("data: " + json.dumps(obj)).encode()
-            events = [b": keep-alive"]
+            events = [b": keep-alive", data(dict(choices=[dict(delta=dict(role="assistant", content=""))]))]
             for field, n in groups:
-                lp = None if not n else {"content": [{"bytes": [65], "logprob": value}] * n}
+                lp = None if not n else {"content": [{"bytes": list(token), "logprob": value}] * n}
                 if n < 0:
                     lp = {"tokens": ["private"]}
                 events.append(data(dict(choices=[dict(delta={field: "A"*max(n, 1)}, logprobs=lp)])))
             events.append(data(dict(choices=[dict(delta={}, finish_reason=finish)])))
             events.append(data(dict(choices=[], usage=dict(completion_tokens=completion, prompt_tokens=15,
+                                                           completion_tokens_details=dict(reasoning_tokens=reasoning),
                                                            prompt_tokens_details=dict(cached_tokens=0)))))
             if done:
                 events.append(b"data: [DONE]")
@@ -51,8 +53,8 @@ class OverlapTest(unittest.TestCase):
         one = [("content", 1)]
         with self.assertRaises(b.CoverageError) as exc:
             replay(one)
-        self.assertEqual(exc.exception.stats, dict(requested=32, completion=32, events=3, frames=1,
-                         content_frames=1, reasoning_frames=0, reasoning_tokens=None, logprob_frames=1,
+        self.assertEqual(exc.exception.stats, dict(requested=32, completion=32, events=4, frames=1,
+                         content_frames=1, reasoning_frames=0, reasoning_tokens=0, logprob_frames=1,
                          logprobs=1, nonzero=1, malformed=0, finish="length", done=True))
         with self.assertRaises(b.CoverageError) as exc:
             replay([("reasoning_content", 0)]*31 + one)
@@ -71,6 +73,7 @@ class OverlapTest(unittest.TestCase):
         self.assertEqual(grouped["logprob"], full["logprob"])
         self.assertEqual(grouped["output"], full["output"])
         for opts in (dict(completion=31), dict(done=False), dict(finish="stop"),
+                     dict(reasoning=1), dict(reasoning=None), dict(token="<｜end▁of▁sentence｜>".encode()),
                      dict(value=0), dict(value=float("nan"))):
             with self.subTest(opts=opts), self.assertRaises(b.CoverageError):
                 replay(one*32, **opts)
@@ -85,7 +88,7 @@ class OverlapTest(unittest.TestCase):
             return ("data: " + json.dumps(dict(choices=[ch]))).encode()
         events = [chunk("AA", 2), chunk("A", 1),
                   b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
-                  b'data: {"usage":{"completion_tokens":3,"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":0}}}',
+                  b'data: {"usage":{"completion_tokens":3,"completion_tokens_details":{"reasoning_tokens":0},"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":0}}}',
                   b'data: [DONE]']
         with patch.object(b.http.client, "HTTPConnection") as client:
             resp = client.return_value.getresponse.return_value
@@ -147,6 +150,53 @@ class OverlapTest(unittest.TestCase):
         self.assertEqual(ok["slowest_index"], 0)
         self.assertEqual(ok["slowest_tps"], .5)
         self.assertEqual(ok["combined_tps"], 1.25)
+
+    def test_frozen_mixed_inputs(self):
+        # Only assistant history is mocked. Exercise real filler, offsets, seeds and request options.
+        def fake(messages, count, seed, ready=None):
+            body = b.request_body(messages, count, seed)
+            self.assertIs(body["thinking"], False)
+            self.assertTrue(body["logprobs"] and body["ignore_eos"])
+            self.assertEqual(body["temperature"], 0)
+            self.assertTrue(messages[-1]["content"].endswith("Keep going with new chapters; do not stop."))
+            start = 0 if ready else 1
+            if ready:
+                ready.set()
+            if seed % 1000 >= 200:
+                start += (0.7, 1.9, 3.1, 4.3)[seed % 10]
+            times = [0, 2, 3, 8] if ready else [6, 7, 8]
+            return dict(start=start, end=9, tokens=times, frames=times, n=count, coverage={},
+                        prompt=10, cached=8 if len(messages) > 1 else 0, text="fixed history",
+                        request=b.digest(body), output="d", logprob="lp")
+
+        def matrix():
+            requests = []
+            for k in (1, 2, 6, 8):
+                for rep in (1, 2, 3):
+                    with patch.object(b, "metrics", side_effect=[0, k+10]):
+                        row = b.run(k, rep, True)
+                    ordered = row["primes"] + row["dec"] + [row["cold"]] + row["short"] + [row["warm"]]
+                    self.assertEqual([r["n"] for r in ordered], [16]*4 + [1024]*k + [32]*6)
+                    requests.extend(r["request"] for r in ordered)
+            self.assertEqual(len(requests), 171)
+            self.assertEqual(len(set(requests)), 171)
+            return b.digest(requests)
+
+        with patch.object(b, "stream", fake), patch.object(b.time, "sleep"):
+            off = matrix()
+            self.assertEqual(off, matrix())
+            self.assertEqual(off, "2eb7339b7f83de98878582bafa16e1dd1ab407ff075491292a5c82ec4b14b6e1")
+
+    def test_no_retry_or_case_skipping_after_early_eos(self):
+        with (patch.object(b.sys, "argv", ["bench", "--execute-isolated", "--mixed"]),
+              patch.object(b.sys, "stdout", io.StringIO()) as stdout,
+              patch.object(b.sys, "stderr", io.StringIO()), patch.object(b, "metrics"),
+              patch.object(b, "stream"), patch.object(b, "summary", return_value={}),
+              patch.object(b, "run", side_effect=b.CoverageError(dict(completion=32, logprobs=1))) as run):
+            with self.assertRaises(b.CoverageError):
+                b.main()
+            run.assert_called_once_with(1, 1, True)
+            self.assertEqual(stdout.getvalue(), "")
 
     def test_matrix(self):
         def fake(messages, count, seed, ready=None):

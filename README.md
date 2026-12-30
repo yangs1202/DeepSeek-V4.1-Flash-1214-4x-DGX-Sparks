@@ -105,7 +105,8 @@ ENGINE_EXTRA_ARGS+=" --setenv DSGB10_FORK_FALLBACK=1"
 |---|---|---|
 | TP4 실험 (기본 꺼짐) | `engine/server/serve.cpp`, `weave.h` | `DSGB10_PF_NEST_CLOCK=1`은 중첩 가능한 단문이 목표 시간의 두 배 이상 기다리면 청크당 한 번만 진입을 한 레이어 앞당긴다. 이전 중첩 복귀 후 같은 기준과 직전 중첩 소요시간을 모두 채워야 한다. 다음 간격은 원래 진입 레이어부터 계산한다. 플래그를 빼고 재기동하면 기존 순서로 돌아간다. 실제 GPU 지연 상한은 보장하지 않는다. |
 | 격리 실험 | `tools/bench/tp4_overlap.py` | 전용 loopback 서버에서 C1·C2·C6·C8 디코드와 장문 입력을 겹쳐 조건별 3회 실행한다. OFF와 ON을 각각 빈 캐시에서 시작한다. ON에는 `--baseline`으로 OFF 결과를 전달한다. 동일 SSE 이벤트의 토큰은 같은 수신 시각으로 기록하며 GPU 내부 생성 간격은 측정하지 않는다. |
-| SSE 검증 | `tools/bench/tp4_overlap.py` | 요청 길이·usage completion·유효 logprob 수가 모두 일치하고 `length`와 `[DONE]`이 확인돼야 한다. 실패 시 본문 없이 content·reasoning·logprob 프레임 수와 스키마 오류 수를 기록한다. 엔진 생성 수는 별도 엔진 로그에서 대조한다. |
+| SSE 검증 | `tools/bench/tp4_overlap.py` | 요청 길이·usage completion·유효 logprob 수가 모두 일치하고 `length`와 `[DONE]`이 확인돼야 한다. 요청에 `thinking=false`를 지정하고 reasoning 0을 확인한다. 조기 EOS나 누락이 있으면 즉시 실패하고 재시도하지 않는다. 실패 시 본문 없이 프레임 수와 스키마 오류 수를 기록한다. 엔진 생성 수는 별도 엔진 로그에서 대조한다. |
+| 합성 입력 | `tools/bench/test_tp4_overlap.py` | #27의 장문 이야기 지시를 사용한다. `--mixed`는 arm마다 warmup 1건을 제외하고 디코더 51건(1024), 단문 준비 48건(16), 단문 후속 48건·장문 cold/warm 24건(각 32)이다. CPU에서는 고정된 가상 응답으로 요청 171건의 해시를 검증한다. 실측에서는 직전 응답을 후속 요청에 넣고 요청·출력·logprob 해시를 비교한다. |
 | CPU 실험 | `engine/server/tests/weave_wall_test.cpp` | 레이어 병합 시간 예산과 중첩 프리필의 대기 반례를 합성 입력으로 검사한다. 서버에 연결되지 않으며 실행 명령은 파일 상단에 있다. |
 | `5f38885` | `engine/server/serve.cpp` | 생성 중인 부모와 8,192토큰 이상을 공유한 텍스트 분기에서 처음 재사용량이 0이면 부모 KV를 저장한 직후 복원 지점을 다시 선택한다. |
 | 실험 (기본 꺼짐) | `engine/server/serve.cpp` | `DSGB10_FORK_FALLBACK=1`이면 부모 세션이 누락된 텍스트 요청에 한해 사용 중이지 않은 메모리 세션에서 8,192토큰 이상 재사용할 수 있는 지점을 찾는다. |

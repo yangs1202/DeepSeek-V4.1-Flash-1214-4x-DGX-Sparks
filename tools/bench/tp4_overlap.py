@@ -63,10 +63,18 @@ class CoverageError(RuntimeError):
         super().__init__("invalid SSE coverage " + json.dumps(stats, sort_keys=True))
 
 
-def stream(messages, count, seed, ready=None):
-    body = dict(model="DeepSeek-V4.1-Flash-1214", messages=messages, temperature=0, seed=seed,
-                max_tokens=count, ignore_eos=True, logprobs=True, stream=True,
+def story(index):
+    return "Write a long, detailed story about %s. Keep going with new chapters; do not stop." % TOPICS[index % len(TOPICS)]
+
+
+def request_body(messages, count, seed):
+    return dict(model="DeepSeek-V4.1-Flash-1214", messages=messages, temperature=0, seed=seed,
+                max_tokens=count, thinking=False, ignore_eos=True, logprobs=True, stream=True,
                 stream_options={"include_usage": True})
+
+
+def stream(messages, count, seed, ready=None):
+    body = request_body(messages, count, seed)
     c = http.client.HTTPConnection("127.0.0.1", 18893, timeout=120)
     text, lp, frames, tokens = [], [], [], []
     usage = None
@@ -134,7 +142,10 @@ def stream(messages, count, seed, ready=None):
     stats.update(done=done, completion=usage.get("completion_tokens"), frames=len(frames),
                  reasoning_tokens=(usage.get("completion_tokens_details") or {}).get("reasoning_tokens"),
                  logprobs=len(lp), nonzero=sum(v != 0 for _, v in lp))
+    # ignore_eos does not make tokens after a frontend EOS visible.
     if (not done or stats["finish"] != "length" or stats["malformed"] or not stats["nonzero"]
+            or stats["reasoning_tokens"] != 0 or stats["reasoning_frames"]
+            or any(bytes(token) == "<｜end▁of▁sentence｜>".encode() for token, _ in lp)
             or len(lp) != count or stats["completion"] != count or len(frames) < 2):
         raise CoverageError(stats)
     return dict(start=t0, end=time.monotonic(), frames=frames, tokens=tokens, request=digest(body), coverage=stats,
@@ -194,20 +205,22 @@ def run(k, repeat, mixed=False):
     primes, followups = [], []
     for i in range(len(offsets)):
         tag = "%s/s%d" % (key, i)
-        prompt = "[bench %s s%d] Notes:\n\n%s\n\nName one word from the notes." % (key, i, filler(tag, 4000))
+        prompt = "[bench %s s%d] Notes:\n\n%s\n\nUse the notes as inspiration. %s" % (
+            key, i, filler(tag, 4000), story(i))
         first = [dict(role="user", content=prompt)]
         primed = stream(first, 16, seed+100+i)
         primes.append(summary(primed))
-        extra = "More notes:\n\n%s\n\nWhich word is new here?" % filler(tag+"/next", 1200)
+        extra = "More notes:\n\n%s\n\nUse these clues for the next ten chapters. %s" % (
+            filler(tag+"/next", 1200), story(i))
         followups.append(first+[dict(role="assistant", content=primed["text"]), dict(role="user", content=extra)])
-    long = "[bench %s long] Read the records below.\n\n%s\n\nIn one sentence, which word appears most often?" % (
-        key, filler(key, 240000))
+    long = "[bench %s long] Read the records below.\n\n%s\n\nUse these records as inspiration. %s" % (
+        key, filler(key, 240000), story(4))
     events = [threading.Event() for _ in range(k)]
     with concurrent.futures.ThreadPoolExecutor(k+1+len(offsets)) as pool:
         jobs = []
         for i, event in enumerate(events):
-            msg = "[bench %s d%d] Write a long, detailed story about %s. Keep going with new chapters; do not stop." % (
-                key, i, TOPICS[i % len(TOPICS)])
+            # Preserve the historical #27 decoder messages, including the per-run prefix.
+            msg = "[bench engram-yield/C%d/r%d d%d] %s" % (k, repeat, i, story(i))
             jobs.append(pool.submit(stream, [dict(role="user", content=msg)], 1024, seed+i, event))
         for event in events:
             if not event.wait(30):
@@ -226,7 +239,8 @@ def run(k, repeat, mixed=False):
     if not window["valid"]:
         return dict(k=k, repeat=repeat, overlap=window, invalid="decoder coverage")
     follow = [dict(role="user", content=long), dict(role="assistant", content=cold["text"]),
-              dict(role="user", content="More records:\n\n%s\n\nNow list the three rarest words." % filler(key+"/follow", 8000))]
+              dict(role="user", content="More records:\n\n%s\n\nUse these clues for the next ten chapters. %s" % (
+                  filler(key+"/follow", 8000), story(4)))]
     warm = stream(follow, 32, seed+9)
     if metrics()-before != k+2+2*len(offsets) or cold["cached"] or not warm["cached"]:
         raise RuntimeError("request count or cache state mismatch")
@@ -294,7 +308,7 @@ def main():
             raise RuntimeError("incomplete baseline")
     metrics()
     try:
-        warmup = stream([dict(role="user", content="Synthetic warmup. Count upwards from 1.")], 32, 42)
+        warmup = stream([dict(role="user", content="[bench warmup] " + story(0))], 32, 42)
     except CoverageError as exc:
         print(json.dumps({"warmup_failed": exc.stats}), file=sys.stderr, flush=True)
         raise SystemExit(1) from None
