@@ -9,9 +9,64 @@ import tp4_overlap as b
 
 
 class OverlapTest(unittest.TestCase):
+    def collect_on(self, change, error=None):
+        req = dict(request="q", output="o", logprob="l", prompt=10, cached=0, n=32,
+                   ttft_ms=100, tps=100, frame_ms=dict(p99=100, maximum=150), arrival_ms=dict(p99=100, maximum=150))
+        warm_id = b.digest(["q", "o", "l", 10, 0, 32])
+        off = {}
+        for k in (1, 2, 6, 8):
+            for i in (1, 2, 3):
+                w = b.overlap([dict(frames=[0, 1, 2, 3], tokens=[0, 1, 2, 3])]*k, 1, 2)
+                row = dict(k=k, repeat=i, experiment="new", warmup_digest=warm_id, overlap=w,
+                           dec=[copy.deepcopy(req) for _ in range(k)], short=[req]*4, primes=[req]*4,
+                           cold=req, warm=req, total_tps=100, combined_tps=100)
+                for name in ("frame_ms", "arrival_ms", "overlap_frame_ms", "overlap_arrival_ms"):
+                    row[name] = dict(p99=100, maximum=150)
+                off[k, i] = row
+        aa = copy.deepcopy(off)
+        aa[1, 1]["total_tps"] = 97
+        def run(k, rep, mixed):
+            row = copy.deepcopy(off[k, rep])
+            if k == 1:
+                change(row)
+            return row
+        args = ["bench", "--execute-isolated", "--mixed", "--experiment", "new",
+                "--baseline", "off", "--control", "aa"]
+        with (patch.object(b.sys, "argv", args), patch.object(b.sys, "stderr", io.StringIO()) as err,
+              patch.object(b.sys, "stdout", io.StringIO()), patch.object(b, "metrics"),
+              patch.object(b, "read_arm", side_effect=[off, aa]), patch.object(b, "run", side_effect=run) as calls,
+              patch.object(b, "stream"), patch.object(b, "summary", return_value=req)):
+            if error:
+                with self.assertRaisesRegex(RuntimeError, error):
+                    b.main()
+            else:
+                b.main()
+            return calls.call_count, [json.loads(x) for x in err.getvalue().splitlines()]
+
+    def test_small_loss_collects_all_and_is_inconclusive(self):
+        count, reports = self.collect_on(lambda row: row.update(total_tps=99))
+        self.assertEqual(count, 12)
+        self.assertIn("total_tps", reports[1]["inconclusive"])
+        self.assertEqual(reports[-1]["paired_verdict"], "inconclusive")
+
+    def test_p99_and_throughput_fail_only_after_all_blocks(self):
+        def regress(row):
+            row["total_tps"] = 94
+            if row["repeat"] == 1:
+                row["dec"][0]["frame_ms"]["p99"] = 106
+        count, reports = self.collect_on(regress, "final paired gate")
+        self.assertEqual(count, 12)
+        self.assertEqual(reports[1]["regressions"], ["d0_frame_p99_ms", "total_tps"])
+        self.assertEqual(reports[1]["on"]["d0_frame_maximum_ms"], [150]*3)
+        self.assertEqual(reports[-1]["paired_verdict"], "fail")
+
+    def test_exact_mismatch_stops_first_pair(self):
+        count, _ = self.collect_on(lambda r: r["dec"][0].update(logprob="different"), "logprob mismatch")
+        self.assertEqual(count, 1)
+
     def test_paired_calibration_and_effect(self):
         req = dict(request="q", prompt=10, cached=0, n=32, output="o", logprob="l",
-                   tps=100, ttft_ms=100, frame_ms=dict(p99=100), arrival_ms=dict(p99=100))
+                   tps=100, ttft_ms=100, frame_ms=dict(p99=100, maximum=120), arrival_ms=dict(p99=100, maximum=120))
         def row(i, rate, short):
             w = b.overlap([dict(frames=[0, 1, 2, 3], tokens=[0, 1, 2, 3])], 1, 2)
             w["decoders"][0]["tps"] = rate
@@ -20,7 +75,7 @@ class OverlapTest(unittest.TestCase):
                      short=[dict(req, ttft_ms=short) for _ in range(4)], dec=[req.copy()],
                      total_tps=100, combined_tps=100)
             for key in ("overlap_frame_ms", "overlap_arrival_ms", "frame_ms", "arrival_ms"):
-                r[key] = dict(p99=100)
+                r[key] = dict(p99=100, maximum=120)
             return copy.deepcopy(r)
         off = [row(i, 100, 100) for i in (1, 2, 3)]
         aa = [row(1, 96, 103), row(2, 102, 98), row(3, 100, 100)]
@@ -37,7 +92,13 @@ class OverlapTest(unittest.TestCase):
         on[1] = row(2, 98, 90)
         result = b.paired_summary(off, aa, on)
         self.assertFalse(result["short_separated"])
+        self.assertIn("d0_overlap_tps", result["inconclusive"])
+        self.assertEqual(result["status"], "inconclusive")
+        on[0] = row(1, 93, 90)
+        on[1] = row(2, 93, 90)
+        result = b.paired_summary(off, aa, on)
         self.assertIn("d0_overlap_tps", result["regressions"])
+        self.assertEqual(result["status"], "fail")
         with self.assertRaisesRegex(RuntimeError, "incomplete"):
             b.paired_summary(off, aa[:2], on)
         with self.assertRaisesRegex(RuntimeError, "severe"):
@@ -49,7 +110,9 @@ class OverlapTest(unittest.TestCase):
                 b.check(off[0], bad, paired=True, calibration=True)
         aa[0]["dec"][0]["frame_ms"]["p99"] = 105.01
         b.check(off[0], aa[0], paired=True, calibration=True)
-        with self.assertRaisesRegex(RuntimeError, "p99"):
+        b.check(off[0], aa[0], paired=True)
+        aa[0]["dec"][0]["frame_ms"]["p99"] = 121
+        with self.assertRaisesRegex(RuntimeError, "severe"):
             b.check(off[0], aa[0], paired=True)
 
     def test_paired_cli_rejects_historical_rows(self):
@@ -219,7 +282,7 @@ class OverlapTest(unittest.TestCase):
                 ready.set()
             if seed % 1000 >= 200:
                 start += (0.7, 1.9, 3.1, 4.3)[seed % 10]
-            times = [0, 2, 3, 8] if ready else [6, 7, 8]
+            times = [.1, 2, 3, 8] if ready else [6, 7, 8]
             return dict(start=start, end=9, tokens=times, frames=times, n=count, coverage={},
                         prompt=10, cached=8 if len(messages) > 1 else 0, text="fixed history",
                         request=b.digest(body), output="d", logprob="lp")
@@ -257,7 +320,7 @@ class OverlapTest(unittest.TestCase):
         def fake(messages, count, seed, ready=None):
             if ready:
                 ready.set()
-            times = [0, 2, 3, 8] if ready else [6, 7, 8]
+            times = [.1, 2, 3, 8] if ready else [6, 7, 8]
             start = 0 if ready else 1
             if seed % 1000 >= 200:
                 start += (0.7, 1.9, 3.1, 4.3)[seed % 10]
@@ -292,7 +355,8 @@ class OverlapTest(unittest.TestCase):
                     with open(path) as src:
                         self.assertEqual([json.loads(line)["arm"] for line in src], [arm]*12)
                     if arm == "on":
-                        reports = [json.loads(line) for line in err.getvalue().splitlines()[1:]]
+                        reports = [json.loads(line) for line in err.getvalue().splitlines()[1:-1]]
+                        self.assertEqual(json.loads(err.getvalue().splitlines()[-1])["paired_verdict"], "inconclusive")
                         self.assertEqual([r["k"] for r in reports], [1, 2, 6, 8])
                         self.assertTrue(all(not r["short_separated"] and not r["regressions"] for r in reports))
                     else:

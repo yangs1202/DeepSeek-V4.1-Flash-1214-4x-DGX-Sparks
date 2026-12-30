@@ -280,14 +280,10 @@ def check(base, trial, *, calibration=False, paired=False):
         for key, ratio in ratios(base, trial).items():
             if key.endswith("tps") and ratio < .90:
                 raise RuntimeError(key+" severe throughput regression")
-            if key.endswith("_ms") and ratio > 1.20:
+            if key.endswith("_ms") and not key.endswith("_maximum_ms") and ratio > 1.20:
                 raise RuntimeError(key+" severe latency regression")
-    limit = 1.20 if calibration else 1.05
-    if paired:
-        for x, y in zip(base["dec"], trial["dec"], strict=True):
-            for key in ("frame_ms", "arrival_ms"):
-                if y[key]["p99"] > limit * x[key]["p99"]:
-                    raise RuntimeError("full decoder p99 regression")
+        return  # Only emergency limits apply while collecting paired samples.
+    limit = 1.05
     for key in ("overlap_frame_ms", "overlap_arrival_ms", "frame_ms", "arrival_ms"):
         if trial[key]["p99"] > limit * base[key]["p99"]:
             raise RuntimeError(key+" p99 regression")
@@ -295,10 +291,10 @@ def check(base, trial, *, calibration=False, paired=False):
         for key in ("frame_ms", "arrival_ms"):
             if y[key]["p99"] > limit * x[key]["p99"]:
                 raise RuntimeError("decoder %d %s p99 regression" % (x["index"], key))
-        if not paired and y["tps"] < x["tps"]:
+        if y["tps"] < x["tps"]:
             raise RuntimeError("decoder %d overlap throughput regression" % x["index"])
     for key in ("combined_tps", "total_tps"):
-        if not paired and trial[key] < base[key]:
+        if trial[key] < base[key]:
             raise RuntimeError(key+" regression")
 
 
@@ -308,9 +304,21 @@ def measures(row):
              overlap_tps=w["combined_tps"], slowest_tps=w["slowest_tps"],
              cold_ms=row["cold"]["ttft_ms"], warm_ms=row["warm"]["ttft_ms"],
              short_ms=statistics.median(s["ttft_ms"] for s in row["short"]))
+    def gaps_for(prefix, source):
+        for kind in ("frame", "arrival"):
+            for stat in ("p99", "maximum"):
+                m[f"{prefix}{kind}_{stat}_ms"] = source[kind+"_ms"][stat]
+    gaps_for("pooled_", row)
+    gaps_for("pooled_overlap_", {key.removeprefix("overlap_"): value for key, value in row.items()
+                                 if key.startswith("overlap_")})
     for i, (d, o) in enumerate(zip(row["dec"], w["decoders"], strict=True)):
         m[f"d{i}_tps"] = d["tps"]
         m[f"d{i}_overlap_tps"] = o["tps"]
+        m[f"d{i}_ttft_ms"] = d["ttft_ms"]
+        gaps_for(f"d{i}_", d)
+        gaps_for(f"d{i}_overlap_", o)
+    for i, s in enumerate(row["short"]):
+        m[f"short{i}_ttft_ms"] = s["ttft_ms"]
     return m
 
 
@@ -329,14 +337,33 @@ def paired_summary(off, aa, on=None):
         if [(r["k"], r["repeat"]) for r in arm] != [(off[0]["k"], i) for i in (1, 2, 3)]:
             raise RuntimeError("incomplete paired block")
     noise = spread(off, aa)
-    result = dict(k=off[0]["k"], aa_over_off=noise)
+    def raw(arm):
+        values = [measures(row) for row in arm]
+        return {key: sorted(v[key] for v in values) for key in values[0]}
+    result = dict(k=off[0]["k"], aa_over_off=noise, off=raw(off), aa=raw(aa))
     if on is not None:
         effects = [spread(ref, on) for ref in (off, aa)]
-        result.update(on_over_off=effects[0], on_over_aa=effects[1])
-        result["regressions"] = sorted({k for effect in effects for k, v in effect.items()
-                                       if (v[1] < 1 if k.endswith("tps") else v[1] > 1)})
+        result.update(on_over_off=effects[0], on_over_aa=effects[1], on=raw(on))
+        failed, uncertain = set(), set()
+        for effect in effects:
+            for key, values in effect.items():
+                if key.endswith("_p99_ms"):
+                    if max(values) > 1.05:
+                        failed.add(key)
+                    continue
+                # Maxima are descriptive. Individual TTFTs also have an emergency stop.
+                if not key.endswith("tps") and key not in ("cold_ms", "warm_ms", "short_ms"):
+                    continue
+                loss = (1-values[1]) if key.endswith("tps") else (values[1]-1)
+                if loss > 0:
+                    band = max(abs(x-1) for x in noise[key])
+                    (failed if loss > band + 1e-12 else uncertain).add(key)
+        result["regressions"] = sorted(failed)
+        result["inconclusive"] = sorted(uncertain - failed)
         noise_max = max(abs(x-1) for x in noise["short_ms"])
         result["short_separated"] = all(max(e["short_ms"]) < 1-noise_max for e in effects)
+        result["status"] = ("fail" if failed else "inconclusive" if uncertain or not result["short_separated"]
+                            else "requires_admission_evidence")
     return result
 
 
@@ -390,6 +417,7 @@ def main():
         warm_id = digest([warm[k] for k in ("request", "output", "logprob", "prompt", "cached", "n")])
         if any(row["warmup_digest"] != warm_id for row in refs.values()):
             raise RuntimeError("warmup mismatch")
+    reports = []
     for c in (1, 2, 6, 8):
         block = []
         for rep in (1, 2, 3):
@@ -416,8 +444,14 @@ def main():
             control = [controls[c, i] for i in (1, 2, 3)] if controls else block
             report = paired_summary(off, control, block if controls else None)
             print(json.dumps(report), file=sys.stderr, flush=True)
-            if report.get("regressions"):
-                raise RuntimeError("paired median regression")
+            reports.append(report)
+    if controls:
+        statuses = [report["status"] for report in reports]
+        verdict = ("fail" if "fail" in statuses else "inconclusive" if "inconclusive" in statuses
+                   else "requires_admission_evidence")
+        print(json.dumps({"paired_verdict": verdict}), file=sys.stderr, flush=True)
+        if verdict == "fail":
+            raise RuntimeError("final paired gate failed")
 
 
 if __name__ == "__main__":
