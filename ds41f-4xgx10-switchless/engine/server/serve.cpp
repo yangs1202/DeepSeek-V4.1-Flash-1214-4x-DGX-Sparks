@@ -1412,9 +1412,17 @@ class Server {
   // between its slices as ever. Without this the request waits for the chunk's other layers and the
   // decode runs between them. False: nothing to nest (the chunk's next slice is due).
   bool nest() {
-    if ((ws_.decode_due && !rot_.empty()) || pending_replay_serial_ != 0 ||
-        !weave::nest_at(nest_rows(), owner_.ced, owner_.replay, owner_.pair, owner_.cancelled, owner_.rows,
-                        owner_.active ? owner_.next_layer : 0, owner_.end_layer, owner_.nest_layer))
+    if ((ws_.decode_due && !rot_.empty()) || pending_replay_serial_ != 0 || !owner_.active) return false;
+    static const bool timed = std::getenv("DSGB10_PF_NEST_CLOCK") &&
+                              std::strcmp(std::getenv("DSGB10_PF_NEST_CLOCK"), "1") == 0;
+    const auto allowed = [&](int at) {
+      return weave::nest_at(nest_rows(), owner_.ced, owner_.replay, owner_.pair, owner_.cancelled, owner_.rows,
+                            at, owner_.end_layer, owner_.nest_layer);
+    };
+    const bool early = !allowed(owner_.next_layer);
+    const double threshold = timed ? 2e-6 * pf_target_us() : 0;
+    if (early && (!timed || rot_.empty() || !allowed(owner_.next_layer + 1) ||
+                  !owner_.nest_clock.due(owner_.next_layer, owner_.nest_layer, now_s(), threshold)))
       return false;
     auto own = reads_.begin();
     for (; own != reads_.end(); ++own)
@@ -1428,12 +1436,15 @@ class Server {
       if (!wait_.empty() || !ready_.empty()) return false;  // those come first, when the chunk has ended
       const Request* next = io_.next_submit();
       if (!next || !nest_ok(*next, chunk_session)) return false;
+      if (early && !owner_.nest_clock.waited(next->t_recv, now_s(), threshold)) return false;
+    } else if (early && !owner_.nest_clock.waited(waiting->t_chunk, now_s(), threshold)) {
+      return false;
     }
     const double t0 = now_s();
     const int at = owner_.next_layer, rows = owner_.rows;
     const unsigned long long chunk_req = own->f.rq.h.req_id;
     parked_ = owner_;
-    parked_.nest_layer = at;
+    parked_.nest_layer = at + int(early);
     owner_ = SliceOwner{};
     parked_pf_ = ws_.pf;
     ws_.pf = {};
@@ -1453,7 +1464,8 @@ class Server {
           got = true;
         }
       }
-      if (got && !nest_ok(e.rq, chunk_session)) {  // a release before it changed its plan
+      if (got && (!nest_ok(e.rq, chunk_session) ||
+                  (early && !parked_.nest_clock.waited(e.rq.t_recv, now_s(), threshold)))) {
         ready_.push_back(std::move(e.rq));
       } else if (got) {
         req = e.rq.h.req_id;
@@ -1469,6 +1481,10 @@ class Server {
     ws_.pf = parked_pf_;
     owner_ = parked_;
     parked_ = SliceOwner{};
+    if (timed) {
+      owner_.nest_clock.finish(t0, now_s(), early);
+      if (early && nest_new_ >= 0) std::printf("serve: timed nest at layer %d, %d rows\n", at, nest_new_);
+    }
     nest_serial_ = 0;
     if (!rot_.empty()) ws_.decode_due = true;  // the requests decoding, then the chunk's next slice
     if (nest_new_ >= 0)
@@ -3481,7 +3497,8 @@ class Server {
     weave::Last pf_after{};
     bool cancelled = false;
     bool cancelled2 = false;
-    int nest_layer = -1;  // DSGB10_PF_NEST: its next layer when it was last set aside
+    int nest_layer = -1;  // DSGB10_PF_NEST: last reserved layer, including any early turn
+    weave::NestClock nest_clock;
   };
   SliceOwner owner_{};
   // DSGB10_PF_NEST (nest): a long chunk set aside between two of its layers, the read that runs

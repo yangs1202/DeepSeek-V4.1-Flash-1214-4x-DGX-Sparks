@@ -44,7 +44,50 @@ struct Owner {
   }
 };
 
+static void timed_nests() {
+  constexpr double threshold = .192;
+  NestClock c;
+  assert(!c.due(4, 1, 1, threshold));
+  c.finish(1, 1.25, false);
+  assert(!c.due(4, 1, 1.499, threshold));
+  assert(c.due(4, 1, 1.5, threshold));
+  assert(!c.due(3, 1, 2, threshold));
+  assert(!c.waited(0, 2, threshold) && !c.waited(1.81, 2, threshold) && c.waited(1.8, 2, threshold));
+  c.finish(2, 2.125, true);
+  assert(!c.due(8, 5, 3, threshold));
+
+  // Each bit marks a layer boundary with an eligible, already aged short read.
+  // A turn taken early spends the following layer's opportunity, including
+  // when the original opportunity would have been the last one in the chunk.
+  int exercised = 0;
+  for (unsigned mask = 0; mask < (1u << 17); ++mask) {
+    NestClock clock;
+    int reserved = -1, count = 0, advances = 0;
+    double now = 1;
+    for (int at = 1; at <= 17; ++at) {
+      now += .080;
+      if (!(mask & (1u << (at - 1)))) continue;
+      auto eligible = [&](int layer) { return nest_at(1024, true, false, false, false, 8192, layer, 20, reserved); };
+      const bool early = !eligible(at);
+      if (early && !(eligible(at + 1) && clock.due(at, reserved, now, threshold))) continue;
+      const int next = at + int(early);
+      assert(next <= 17 && (reserved < 0 || next - reserved >= kNestGap));
+      reserved = next;
+      ++count;
+      advances += early;
+      clock.finish(now, now + .2, early);
+      now += .2;
+    }
+    assert(count <= 5 && advances <= 1);
+    exercised += advances;
+    if (mask == 0x1ffff) assert(count == 5 && advances == 1);
+  }
+  assert(exercised > 0);
+  std::printf("synthetic aged nest: %d of 131072 masks advanced once\n", exercised);
+}
+
 int main() {
+  timed_nests();
   // The production helper alone permits 79 ms against a 63 ms reference.
   // serve.cpp has additional eligibility gates, which this probe does not relax.
   assert(tail_slice_end(3, 2304, 20, 0, 90000, 2000, 45000, 32000, true) == 5);
