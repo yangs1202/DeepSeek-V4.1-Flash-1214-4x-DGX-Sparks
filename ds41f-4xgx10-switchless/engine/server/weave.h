@@ -114,6 +114,28 @@ constexpr bool nest_at(int cap, bool ced, bool replay, bool pair, bool cancelled
 // The reads that may run in the side buffers: one chunk of text rows, not begun.
 constexpr bool nest_fits(int cap, int new_rows) { return new_rows >= 1 && new_rows <= cap; }
 
+// At most one early turn per chunk. Reserve the original layer so the
+// following turn cannot also move forward. All times are monotonic seconds.
+struct NestClock {
+  double restored = 0, duration = 0;
+  bool advanced = false;
+
+  bool due(int layer, int last, double now, double threshold) const {
+    return !advanced && last > 0 && layer - last == kNestGap - 1 && restored > 0 && duration > 0 &&
+           now - restored >= std::max(duration, threshold);
+  }
+
+  bool waited(double received, double now, double threshold) const {
+    return received > 0 && now - received >= threshold;
+  }
+
+  void finish(double start, double end, bool early) {
+    restored = end;
+    duration = end - start;
+    advanced |= early;
+  }
+};
+
 constexpr uint64_t kWaitedEvery = 4;  // every fourth chunk is the longest-waiting read's
 
 // TP4 mixed CED only. Reserve a decode step and the guard before spending

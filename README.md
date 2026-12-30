@@ -103,6 +103,15 @@ ENGINE_EXTRA_ARGS+=" --setenv DSGB10_FORK_FALLBACK=1"
 
 | 커밋 | 파일 | 내용 |
 |---|---|---|
+| 대응 반복 실험 | `tools/bench/tp4_overlap.py` | 세 arm 모두 `--mixed --experiment ID`로 한 창의 새 ID를 사용한다. OFF는 참조 없이, AA는 `--baseline OFF`, ON은 `--baseline OFF --control AA`로 실행한다. 이전 결과는 제외한다. 요청·출력·logprob·캐시·warmup 불일치는 즉시 중단한다. |
+| 수집 중단 기준 | `tools/bench/tp4_overlap.py` | 처리량 10% 초과 하락, 개별 또는 집계 TTFT·SSE p99 20% 초과 상승은 AA와 ON 모두 즉시 중단한다. 정확성·coverage·환경 위반도 즉시 중단한다. 나머지는 C별 3회를 모두 수집하고 원값과 대응 비율의 [최소, 중앙, 최대]를 기록한다. SSE 최대 간격은 별도 보고한다. |
+| 최종 판정 | `tools/bench/tp4_overlap.py` | ON의 전체·겹침, 개별·통합 SSE p99가 어느 한 회차라도 두 기준선 중 하나보다 5% 초과 상승하면 최종 실패다. 개별·전체 처리량과 cold·warm·단문 TTFT의 대응 비율 중앙값이 악화되면 같은 C·지표의 AA 최대 절대 변동 이내는 판정 보류, 초과는 실패다. 보류는 통과가 아니다. |
+| 개선 해석 | `tools/bench/tp4_overlap.py` | 각 회차 단문 4건의 중앙 TTFT를 사용한다. 모든 C에서 두 기준선 대비 3회 최저 개선율이 해당 C의 AA 최대 절대 변동보다 크고 실제 조기 진입이 확인될 때만 단문 개선 근거로 쓴다. 이 범위는 신뢰구간이 아니다. SSE 수신 간격으로 엔진 ITL을 판정하지 않는다. |
+| TP4 실험 (기본 꺼짐) | `engine/server/serve.cpp`, `weave.h` | `DSGB10_PF_NEST_CLOCK=1`은 중첩 가능한 단문이 목표 시간의 두 배 이상 기다리면 청크당 한 번만 진입을 한 레이어 앞당긴다. 이전 중첩 복귀 후 같은 기준과 직전 중첩 소요시간을 모두 채워야 한다. 다음 간격은 원래 진입 레이어부터 계산한다. 플래그를 빼고 재기동하면 기존 순서로 돌아간다. 실제 GPU 지연 상한은 보장하지 않는다. |
+| 격리 실험 | `tools/bench/tp4_overlap.py` | 전용 loopback 서버에서 C1·C2·C6·C8 디코드와 장문 입력을 겹쳐 조건별 3회 실행한다. OFF와 ON을 각각 빈 캐시에서 시작한다. ON에는 `--baseline`으로 OFF 결과를 전달한다. 동일 SSE 이벤트의 토큰은 같은 수신 시각으로 기록하며 GPU 내부 생성 간격은 측정하지 않는다. |
+| SSE 검증 | `tools/bench/tp4_overlap.py` | 요청 길이·usage completion·유효 logprob 수가 모두 일치하고 `length`와 `[DONE]`이 확인돼야 한다. 요청에 `thinking=false`를 지정하고 reasoning 0을 확인한다. 조기 EOS나 누락이 있으면 즉시 실패하고 재시도하지 않는다. 실패 시 본문 없이 프레임 수와 스키마 오류 수를 기록한다. 엔진 생성 수는 별도 엔진 로그에서 대조한다. |
+| 합성 입력 | `tools/bench/test_tp4_overlap.py` | #27의 장문 이야기 지시를 사용한다. `--mixed`는 arm마다 warmup 1건을 제외하고 디코더 51건(1024), 단문 준비 48건(16), 단문 후속 48건·장문 cold/warm 24건(각 32)이다. CPU에서는 고정된 가상 응답으로 요청 171건의 해시를 검증한다. 실측에서는 직전 응답을 후속 요청에 넣고 요청·출력·logprob 해시를 비교한다. |
+| CPU 실험 | `engine/server/tests/weave_wall_test.cpp` | 레이어 병합 시간 예산과 중첩 프리필의 대기 반례를 합성 입력으로 검사한다. 서버에 연결되지 않으며 실행 명령은 파일 상단에 있다. |
 | `5f38885` | `engine/server/serve.cpp` | 생성 중인 부모와 8,192토큰 이상을 공유한 텍스트 분기에서 처음 재사용량이 0이면 부모 KV를 저장한 직후 복원 지점을 다시 선택한다. |
 | 실험 (기본 꺼짐) | `engine/server/serve.cpp` | `DSGB10_FORK_FALLBACK=1`이면 부모 세션이 누락된 텍스트 요청에 한해 사용 중이지 않은 메모리 세션에서 8,192토큰 이상 재사용할 수 있는 지점을 찾는다. |
 | `388874a` | `engine/server/serve.cpp`, `weave.h`, `tests/weave_model.cpp` | `DSGB10_PF_WARM_TURN=1`은 cache hit 8,192토큰 이상, 신규 128~1,024토큰인 CED 요청과 디코드 하나가 겹치면 인코더를 7~10층씩 실행하고 replay를 한 번에 처리한다. TP4 fair weave와 Engram yield가 필요하며 추가 요청이 대기하면 기존 교대 간격을 사용한다. 기본값은 꺼짐이다. |
