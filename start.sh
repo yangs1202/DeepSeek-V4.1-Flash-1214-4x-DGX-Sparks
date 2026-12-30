@@ -77,7 +77,7 @@ if [[ "$DRY_RUN" == 1 ]]; then
   cuda_nvcc=$(detect_cuda_nvcc || true)
   cuda135_nvcc="${CUDA_135_NVCC:-/usr/local/cuda-13.5/bin/nvcc}"
   if [[ -x "$cuda135_nvcc" ]]; then
-    printf '  CUDA_TOOLKIT      = %s (CUDA 13.5 installed; INSTALL_CUDA_135=%s)\n' "${cuda135_nvcc%/bin/nvcc}" "$INSTALL_CUDA_135"
+    printf '  CUDA_TOOLKIT      = %s (CUDA 13.5 installed; used with INSTALL_CUDA_135=1, now %s)\n' "${cuda_nvcc%/bin/nvcc}" "$INSTALL_CUDA_135"
   elif [[ "$INSTALL_CUDA_135" == 1 ]]; then
     printf '  CUDA_TOOLKIT      = %s (INSTALL_CUDA_135=1 -> would install cuda-toolkit-13-5 side-by-side via apt)\n' "${cuda_nvcc:-missing}"
   else

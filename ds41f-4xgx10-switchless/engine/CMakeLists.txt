@@ -2,10 +2,14 @@
 # Each line of work owns one subdirectory with its own CMakeLists.txt; it is picked up when present.
 cmake_minimum_required(VERSION 3.28)
 if(NOT DEFINED CMAKE_CUDA_COMPILER)
-  if(EXISTS /usr/local/cuda-13.5/bin/nvcc)
-    set(CMAKE_CUDA_COMPILER /usr/local/cuda-13.5/bin/nvcc)
+  # CUDA 13.5 is opt-in (INSTALL_CUDA_135=1 passes it as CMAKE_CUDA_COMPILER): an installed one is not taken up
+  # by itself while 13.0 is there.
+  if(EXISTS /usr/local/cuda-13.0/bin/nvcc)
+    set(CMAKE_CUDA_COMPILER /usr/local/cuda-13.0/bin/nvcc)
   elseif(EXISTS /usr/local/cuda/bin/nvcc)
     set(CMAKE_CUDA_COMPILER /usr/local/cuda/bin/nvcc)
+  elseif(EXISTS /usr/local/cuda-13.5/bin/nvcc)
+    set(CMAKE_CUDA_COMPILER /usr/local/cuda-13.5/bin/nvcc)
   else()
     set(CMAKE_CUDA_COMPILER /usr/local/cuda-13.0/bin/nvcc)
   endif()

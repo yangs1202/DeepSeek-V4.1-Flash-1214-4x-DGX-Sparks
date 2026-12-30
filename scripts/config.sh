@@ -131,7 +131,7 @@ fi
 # --- Operations -------------------------------------------------------------------------------------------------------
 : "${DRY_RUN:=0}"
 : "${REBUILD:=0}"                   # 1 = force rebuild of engine and frontend binaries
-: "${INSTALL_CUDA_135:=0}"          # 1 = install cuda-toolkit-13-5 side-by-side on rank 0 if missing (driver untouched)
+: "${INSTALL_CUDA_135:=0}"          # 1 = build with CUDA 13.5, installed side-by-side on rank 0 if missing (driver untouched)
 if [[ "$INSTALL_CUDA_135" != 0 && "$INSTALL_CUDA_135" != 1 ]]; then
   printf '[E_CONFIG] INSTALL_CUDA_135 must be 0 or 1 (got: %s)\n' "$INSTALL_CUDA_135" >&2
   exit 1

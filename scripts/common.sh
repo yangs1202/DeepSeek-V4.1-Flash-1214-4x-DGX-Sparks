@@ -299,14 +299,19 @@ primary_lan_addr() {
   printf '127.0.0.1\n'
 }
 
+# The toolkit a new build takes, in engine/CMakeLists.txt's order. CUDA 13.5 goes first only with
+# INSTALL_CUDA_135=1: a toolkit that merely got installed must not change what a restart builds.
 detect_cuda_nvcc() {
   local cuda135="${CUDA_135_NVCC:-/usr/local/cuda-13.5/bin/nvcc}"
-  if [[ -x "$cuda135" ]]; then
+  local cuda130="${CUDA_130_NVCC:-/usr/local/cuda-13.0/bin/nvcc}"
+  if [[ "${INSTALL_CUDA_135:-0}" == 1 && -x "$cuda135" ]]; then
     printf '%s\n' "$cuda135"
+  elif [[ -x "$cuda130" ]]; then
+    printf '%s\n' "$cuda130"
   elif [[ -x /usr/local/cuda/bin/nvcc ]]; then
     printf '%s\n' "/usr/local/cuda/bin/nvcc"
-  elif [[ -x /usr/local/cuda-13.0/bin/nvcc ]]; then
-    printf '%s\n' "/usr/local/cuda-13.0/bin/nvcc"
+  elif [[ -x "$cuda135" ]]; then
+    printf '%s\n' "$cuda135"
   elif command -v nvcc >/dev/null 2>&1; then
     command -v nvcc
   fi
@@ -347,7 +352,7 @@ ensure_cuda_135() {
   [[ -x "$cuda135_nvcc" ]] \
     || fail E_DEPS "cuda-toolkit-13-5 installed, but $cuda135_nvcc is missing or not executable."
   CUDA_135_JUST_INSTALLED=1
-  log "CUDA 13.5 installed at ${cuda135_nvcc%/bin/nvcc} (engine build will use it automatically; workers do not need CUDA 13.5 installed)."
+  log "CUDA 13.5 installed at ${cuda135_nvcc%/bin/nvcc} (this build uses it; keep INSTALL_CUDA_135=1 to stay on it; workers do not need CUDA 13.5 installed)."
 }
 
 ensure_built() {
@@ -358,7 +363,9 @@ ensure_built() {
   local cache="$ENGINE_DIR/$ENGINE_BUILD_DIR/CMakeCache.txt"
   local front_bin="$ENGINE_DIR/frontend/target/release/dsfront"
   local cuda135_nvcc="${CUDA_135_NVCC:-/usr/local/cuda-13.5/bin/nvcc}"
-  local need_eng=0 need_front=0 clear_cmake_cache=0
+  local cuda130_nvcc="${CUDA_130_NVCC:-/usr/local/cuda-13.0/bin/nvcc}"
+  local need_eng=0 need_front=0 clear_cmake_cache=0 cached_135=0
+  local cuda_args=()
   if [[ "$REBUILD" == 1 || "${CUDA_135_JUST_INSTALLED:-0}" == 1 || ! -x "$eng_bin" || ! -x "$load_bin" ]]; then
     need_eng=1
   elif [[ "$TP_RANKS" == 8 || -f "$cache" ]] && ! grep -qs "^DSGB10_RANKS:STRING=$TP_RANKS$" "$cache"; then
@@ -366,7 +373,16 @@ ensure_built() {
   elif [[ -n "$(find "$ENGINE_DIR/engine" -maxdepth 3 -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.cpp' -o -name '*.h' -o -name 'CMakeLists.txt' \) -newer "$eng_bin" -print -quit 2>/dev/null)" ]]; then
     need_eng=1
   fi
-  if [[ -f "$cache" && -x "$cuda135_nvcc" ]] && ! grep -qs "^CUDA_cudart_static_LIBRARY:FILEPATH=/usr/local/cuda-13\.5/" "$cache"; then
+  if grep -qs "^CUDA_cudart_static_LIBRARY:FILEPATH=/usr/local/cuda-13\.5/" "$cache"; then
+    cached_135=1
+  fi
+  if [[ "${INSTALL_CUDA_135:-0}" == 1 ]]; then
+    cuda_args=(-DCMAKE_CUDA_COMPILER="$cuda135_nvcc")
+    if [[ -f "$cache" && "$cached_135" == 0 ]]; then
+      need_eng=1
+      clear_cmake_cache=1
+    fi
+  elif [[ "$cached_135" == 1 && -x "$cuda130_nvcc" ]]; then  # the way back
     need_eng=1
     clear_cmake_cache=1
   fi
@@ -377,14 +393,14 @@ ensure_built() {
   fi
   if [[ "$need_eng" == 1 ]]; then
     if [[ "$clear_cmake_cache" == 1 ]]; then
-      log "Switching CMake CUDA compiler cache to CUDA 13.5..."
+      log "Switching CMake CUDA compiler cache to $(detect_cuda_nvcc)..."
       rm -rf "$ENGINE_DIR/$ENGINE_BUILD_DIR/CMakeCache.txt" "$ENGINE_DIR/$ENGINE_BUILD_DIR/CMakeFiles"
     fi
-    if [[ ! -x "$cuda135_nvcc" ]]; then
-      log "CUDA 13.5 not found; building with existing CUDA toolkit ($(detect_cuda_nvcc || echo auto)). Pass --install-cuda-13-5 or INSTALL_CUDA_135=1 to install cuda-toolkit-13-5 side-by-side."
+    if [[ "${INSTALL_CUDA_135:-0}" != 1 ]]; then
+      log "Building with the existing CUDA toolkit ($(detect_cuda_nvcc || echo auto)). Pass --install-cuda-13-5 or INSTALL_CUDA_135=1 to build with CUDA 13.5 (installed side-by-side if missing)."
     fi
     log "Building C++/CUDA engine (sm_121a)..."
-    (cd "$ENGINE_DIR" && cmake -S engine -B "$ENGINE_BUILD_DIR" -DDSGB10_RANKS="$TP_RANKS" && cmake --build "$ENGINE_BUILD_DIR" -j4 --target dsgb10_rank dsw_convert engram_pack dsw_verify dsw_load)
+    (cd "$ENGINE_DIR" && cmake -S engine -B "$ENGINE_BUILD_DIR" -DDSGB10_RANKS="$TP_RANKS" "${cuda_args[@]}" && cmake --build "$ENGINE_BUILD_DIR" -j4 --target dsgb10_rank dsw_convert engram_pack dsw_verify dsw_load)
   fi
   if [[ "$need_front" == 1 ]]; then
     log "Building Rust frontend (dsfront)..."

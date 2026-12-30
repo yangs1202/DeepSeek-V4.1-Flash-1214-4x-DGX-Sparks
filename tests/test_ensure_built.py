@@ -25,7 +25,8 @@ def executable(path, text="#!/bin/sh\n"):
     path.chmod(0o755)
 
 
-def run_ensure_built(built=(), cache_text=None, install_cuda_135=0, cuda135_present=True, apt_has_pkg=True):
+def run_ensure_built(built=(), cache_text=None, install_cuda_135=0, cuda135_present=True, apt_has_pkg=True,
+                     cuda130_present=False):
     """Run ensure_built on a scratch engine tree; return (calls, stdout, stderr, cache_exists)."""
     with tempfile.TemporaryDirectory() as td:
         tree, tools, calls = Path(td, "tree"), Path(td, "tools"), Path(td, "calls")
@@ -43,6 +44,9 @@ def run_ensure_built(built=(), cache_text=None, install_cuda_135=0, cuda135_pres
         cuda135_nvcc = Path(td, "cuda-13.5/bin/nvcc")
         if cuda135_present:
             executable(cuda135_nvcc)
+        cuda130_nvcc = Path(td, "cuda-13.0/bin/nvcc")
+        if cuda130_present:
+            executable(cuda130_nvcc)
 
         # Stub sudo/apt-get/apt-cache so INSTALL_CUDA_135=1 can be tested offline without root or network.
         executable(
@@ -72,6 +76,7 @@ def run_ensure_built(built=(), cache_text=None, install_cuda_135=0, cuda135_pres
             COMMON=str(SCRIPTS / "common.sh"),
             INSTALL_CUDA_135=str(install_cuda_135),
             CUDA_135_NVCC=str(cuda135_nvcc),
+            CUDA_130_NVCC=str(cuda130_nvcc),
         )
         proc = subprocess.run(
             ["bash", "-euo", "pipefail", "-c", RUN],
@@ -153,11 +158,37 @@ class TestEnsureBuilt(unittest.TestCase):
         self.assertIn("Package cuda-toolkit-13-5 not found", proc.stderr)
         self.assertFalse(any("apt-get install" in c for c in calls), calls)
 
-    def test_stale_cache_rebuilds_when_cuda_135_is_present(self):
+    CACHE_130 = "DSGB10_RANKS:STRING=4\nCUDA_cudart_static_LIBRARY:FILEPATH=/usr/local/cuda-13.0/lib/libcudart_static.a\n"
+    CACHE_135 = CACHE_130.replace("13.0", "13.5")
+
+    def test_installed_cuda_135_is_not_taken_up_without_the_flag(self):
+        proc, calls, cache_exists = run_ensure_built(
+            built=[ENGINE_BIN, LOAD_BIN, FRONT_BIN], cache_text=self.CACHE_130, install_cuda_135=0, cuda135_present=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls, [])
+        self.assertTrue(cache_exists)
+
+    def test_new_build_names_cuda_135_only_with_the_flag(self):
+        for flag in (0, 1):
+            proc, calls, _ = run_ensure_built(built=[], install_cuda_135=flag, cuda135_present=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            configure = next(c for c in calls if c.startswith("cmake -S"))
+            self.assertEqual("-DCMAKE_CUDA_COMPILER=" in configure, flag == 1, configure)
+            self.assertFalse(any(c.startswith(("sudo ", "apt-get ", "apt-cache ")) for c in calls), calls)
+
+    def test_dropping_the_flag_goes_back_to_cuda_130(self):
+        proc, calls, cache_exists = run_ensure_built(
+            built=[ENGINE_BIN, LOAD_BIN, FRONT_BIN], cache_text=self.CACHE_135, install_cuda_135=0, cuda130_present=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(cache_exists)
+        self.assertIn("dsgb10_rank", self.targets(calls))
+        self.assertNotIn("-DCMAKE_CUDA_COMPILER", " ".join(calls))
+
+    def test_stale_cache_rebuilds_when_cuda_135_is_requested(self):
         proc, calls, cache_exists = run_ensure_built(
             built=[ENGINE_BIN, LOAD_BIN, FRONT_BIN],
             cache_text="DSGB10_RANKS:STRING=4\nCUDA_cudart_static_LIBRARY:FILEPATH=/usr/local/cuda-13.0/targets/sbsa-linux/lib/libcudart_static.a\n",
-            install_cuda_135=0,
+            install_cuda_135=1,
             cuda135_present=True,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -166,7 +197,11 @@ class TestEnsureBuilt(unittest.TestCase):
 
     def test_start_sh_dry_run_accepts_install_cuda_135_flag_in_either_order(self):
         for args in (["--install-cuda-13-5"], ["restart", "--install-cuda-13-5"], ["--install-cuda-13-5", "restart"]):
-            env = dict(os.environ, DRY_RUN="1", CUDA_135_NVCC="/nonexistent/cuda-13.5/bin/nvcc")
+            env = dict(os.environ, DRY_RUN="1", CUDA_135_NVCC="/nonexistent/cuda-13.5/bin/nvcc",
+                       FLEET_FILE=str(ROOT / "ds41f-4xgx10-switchless/fleet/homelab.conf"))
+            # start.sh refuses workers other than the fleet file's
+            fleet = dict(re.findall(r"^(RANK\d_SSH)=[\"']?([^\"'\s#]+)", Path(env["FLEET_FILE"]).read_text(), re.M))
+            env.update(WORKER=fleet["RANK1_SSH"], WORKER2=fleet["RANK2_SSH"], WORKER3=fleet["RANK3_SSH"])
             proc = subprocess.run(
                 [str(ROOT / "start.sh"), *args],
                 env=env,
