@@ -13,12 +13,13 @@ using namespace srv::weave;
 // The caller must cover every live decoder through its next enqueue, including
 // handoff, drain and any other turns. Unknown coverage disables the extra join.
 struct Window {
-  uint32_t age, decode, handoff, pair, off_gap;
+  uint32_t age, decode, handoff, pair;
   bool covered;
 
   bool allow(bool enabled = false) const {
-    if (!enabled || !covered || !decode || !pair || !off_gap) return false;
+    if (!enabled || !covered || !decode || !pair) return false;
     const uint64_t cost = uint64_t(age) + decode + handoff + pair;
+    const uint64_t off_gap = cost - pair + pair / 2;
     return cost <= 90000 && cost * 100 <= uint64_t(off_gap) * 105;
   }
 };
@@ -47,29 +48,26 @@ int main() {
   // The production helper alone permits 79 ms against a 63 ms reference.
   // serve.cpp has additional eligibility gates, which this probe does not relax.
   assert(tail_slice_end(3, 2304, 20, 0, 90000, 2000, 45000, 32000, true) == 5);
-  Window warning{2000, 45000, 0, 32000, 63000, true};
+  Window warning{2000, 45000, 0, 32000, true};
   assert(!warning.allow(true));
-  Window edge{2000, 48000, 2000, 32000, 80000, true};
+  Window edge{2000, 72000, 2000, 8000, true};
   assert(!edge.allow() && edge.allow(true));
-  ++edge.handoff;
+  edge.pair += 2;
   assert(!edge.allow(true));
-  edge.handoff = 0;
+  edge.pair = 8000;
   edge.covered = false;
   assert(!edge.allow(true));
   unsigned accepted = 0, attempts = 0;
-  for (uint32_t age : {0u, 2000u, 20000u, UINT32_MAX})
-    for (uint32_t decode : {0u, 45000u, 55000u, 62000u, 75000u})
-      for (uint32_t pair : {0u, 16000u, 32000u, UINT32_MAX})
-        for (uint32_t gap : {0u, 63000u, 80000u, 96000u}) {
-          Window w{age, decode, 2000, pair, gap, true};
-          ++attempts;
-          assert(!w.allow());
-          if (!w.allow(true)) continue;
-          ++accepted;
-          const uint64_t wall = uint64_t(age) + decode + 2000 + pair;
-          assert(decode && pair && wall <= std::min(90000u, gap + gap / 20));
-        }
-  assert(accepted && accepted < attempts);
+  for (uint32_t rows = 2049; rows <= 3072; ++rows)
+    for (uint32_t decode : {26000u, 38000u, 45000u, 55000u, 63000u, 79000u}) {
+      Window w{2000, decode, 0, 2 * (7000 + (346 * rows + 99) / 100), true};
+      ++attempts;
+      assert(!w.allow());
+      accepted += w.allow(true);
+    }
+  assert(!accepted && attempts == 6144);
+  Window overflow{UINT32_MAX, UINT32_MAX, 0, 2, true};
+  assert(!overflow.allow(true));
   std::printf("synthetic window %u/%u eligible, 63->79 rejected\n", accepted, attempts);
 
   for (uint32_t cost : {80000u, 300000u, 600000u}) {
